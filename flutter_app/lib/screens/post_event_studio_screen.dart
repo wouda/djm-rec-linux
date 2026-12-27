@@ -625,7 +625,9 @@ class _PostEventStudioScreenState extends State<PostEventStudioScreen> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: const Color(0xFF232A3B)),
       ),
-      child: Column(
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
@@ -691,6 +693,7 @@ class _PostEventStudioScreenState extends State<PostEventStudioScreen> {
             onChanged: (v) => setState(() => _exportFullEvent = v ?? true),
           ),
         ],
+      ),
       ),
     );
   }

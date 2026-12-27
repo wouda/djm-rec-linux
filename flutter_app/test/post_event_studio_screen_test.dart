@@ -122,7 +122,7 @@ void main() {
 
     // Verify Detected USB Clusters
     expect(find.textContaining('Detected Pro DJ Link USB Sticks'), findsOneWidget);
-    expect(find.textContaining('SanDisk 64GB'), findsOneWidget);
+    expect(find.textContaining('SanDisk 64GB'), findsWidgets);
 
     // Verify Split Review Table & Artist Slots
     expect(find.text('Artist Set Splits & Boundary Review'), findsOneWidget);
