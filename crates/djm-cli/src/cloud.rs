@@ -6,13 +6,15 @@ use djm_common::cloud::{
 };
 use djm_common::config::AppConfig;
 use djm_common::protocol::{default_socket_path, HotspotControl, RecordingState, Telemetry};
-use djm_common::studio::Preset;
+use djm_common::studio::{parse_session_log, Preset};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::process::Command as TokioCommand;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 /// Returns available disk space in GiB for the given directory.
@@ -22,7 +24,7 @@ pub fn free_disk_gb(dir: &Path) -> f64 {
     } else {
         dir.parent().unwrap_or_else(|| Path::new("/"))
     };
-    if let Ok(output) = Command::new("df")
+    if let Ok(output) = StdCommand::new("df")
         .args(["-B1", "--output=avail", &check_path.to_string_lossy()])
         .output()
     {
@@ -38,7 +40,7 @@ pub fn free_disk_gb(dir: &Path) -> f64 {
 }
 
 pub fn rclone_available() -> bool {
-    Command::new("rclone")
+    StdCommand::new("rclone")
         .arg("version")
         .output()
         .map(|o| o.status.success())
@@ -63,26 +65,101 @@ pub fn harden_rclone_config_permissions() {
 pub fn resolve_remote_folder(template: &str, filename: &str) -> String {
     let date = filename
         .split('_')
-        .find(|tok| tok.len() == 10 && tok.chars().nth(4) == Some('-') && tok.chars().nth(7) == Some('-'))
+        .find(|tok| {
+            tok.len() == 10 && tok.chars().nth(4) == Some('-') && tok.chars().nth(7) == Some('-')
+        })
         .unwrap_or("unknown-date");
-    let mixer = filename
-        .split('_')
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("_");
+    let mixer = filename.split('_').take(2).collect::<Vec<_>>().join("_");
     template
         .replace("{date}", date)
         .replace("{mixer}", if mixer.is_empty() { "DJM" } else { &mixer })
 }
 
+/// Returns true if a segment's `.log` indicates it is a short (< 300 s) warmup soundcheck.
+pub fn is_warmup_segment(flac_path: &Path) -> bool {
+    let log_path = flac_path.with_extension("log");
+    if !log_path.exists() {
+        return false;
+    }
+    if let Ok(parsed) = parse_session_log(&log_path) {
+        let short = parsed.total_duration_secs.map(|d| d < 300.0).unwrap_or(false);
+        let silence_stopped = parsed
+            .stop_reason
+            .as_deref()
+            .map(|r| r.contains("Silence Timeout"))
+            .unwrap_or(false);
+        return short && silence_stopped;
+    }
+    false
+}
+
+/// Runs an async child command in its own Unix session/process group (`setsid`),
+/// aborting the entire process group immediately (`SIGTERM`, then `SIGKILL` after 2 s)
+/// if `abort_rx` transitions to `Some(reason)`.
+pub async fn run_abortable_command(
+    mut cmd: TokioCommand,
+    abort_rx: &mut watch::Receiver<Option<String>>,
+) -> Result<std::process::Output> {
+    if let Some(reason) = abort_rx.borrow().clone() {
+        return Err(anyhow!("Aborted before launch: {}", reason));
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn()?;
+    let pid = child.id();
+
+    let wait_fut = child.wait_with_output();
+    tokio::pin!(wait_fut);
+
+    loop {
+        tokio::select! {
+            res = &mut wait_fut => {
+                return Ok(res?);
+            }
+            changed = abort_rx.changed() => {
+                if changed.is_ok() {
+                    if let Some(reason) = abort_rx.borrow().clone() {
+                        #[cfg(unix)]
+                        if let Some(p) = pid {
+                            unsafe {
+                                libc::kill(-(p as i32), libc::SIGTERM);
+                            }
+                            let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                            unsafe {
+                                libc::kill(-(p as i32), libc::SIGKILL);
+                            }
+                        }
+                        return Err(anyhow!("Aborted mid-flight: {}", reason));
+                    }
+                } else {
+                    // Sender dropped; finish waiting normally
+                    return Ok(wait_fut.await?);
+                }
+            }
+        }
+    }
+}
+
 /// Renders an auto-mastered MP3 from a finalized `.flac` file using `djm_common::studio::Preset`
-/// ("streaming" = -14 LUFS / -1 dBTP, "club" = -11 LUFS / -1 dBTP).
-pub fn render_auto_mastered_mp3(
+/// ("streaming" = -14 LUFS / -1 dBTP, "club" = -11 LUFS / -1 dBTP), aborting cleanly if signaled.
+pub async fn render_auto_mastered_mp3(
     source_flac: &Path,
     dest_mp3: &Path,
     preset_name: &str,
     bitrate_kbps: u32,
     single_threaded: bool,
+    abort_rx: &mut watch::Receiver<Option<String>>,
 ) -> Result<()> {
     let preset = match preset_name.to_lowercase().as_str() {
         "club" => Preset::Club,
@@ -102,8 +179,10 @@ pub fn render_auto_mastered_mp3(
         target_lufs, ceiling_dbtp
     );
 
-    let mut cmd = Command::new("nice");
-    cmd.args(["-n", "15", "ionice", "-c3", "ffmpeg", "-y", "-nostats", "-loglevel", "error"]);
+    let mut cmd = TokioCommand::new("nice");
+    cmd.args([
+        "-n", "15", "ionice", "-c3", "ffmpeg", "-y", "-nostats", "-loglevel", "error",
+    ]);
     if single_threaded {
         cmd.args(["-threads", "1"]);
     }
@@ -121,7 +200,13 @@ pub fn render_auto_mastered_mp3(
         &tmp_mp3.to_string_lossy(),
     ]);
 
-    let out = cmd.output()?;
+    let out = match run_abortable_command(cmd, abort_rx).await {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_mp3);
+            return Err(e);
+        }
+    };
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp_mp3);
         let stderr = redact_secrets(&String::from_utf8_lossy(&out.stderr));
@@ -131,14 +216,16 @@ pub fn render_auto_mastered_mp3(
     Ok(())
 }
 
-/// Uploads a single file to `remote_dir` via `rclone copy` and verifies with `rclone check --one-way`.
-pub fn rclone_upload_and_verify(
+/// Uploads a single file to `remote_dir` via `rclone copy` and verifies with `rclone check --one-way`,
+/// supporting immediate mid-flight process-group abort.
+pub async fn rclone_upload_and_verify(
     rclone_bin: &str,
     local_file: &Path,
     remote_dir: &str,
     bwlimit: &str,
+    abort_rx: &mut watch::Receiver<Option<String>>,
 ) -> Result<()> {
-    let mut copy_cmd = Command::new(rclone_bin);
+    let mut copy_cmd = TokioCommand::new(rclone_bin);
     copy_cmd.args([
         "copy",
         &local_file.to_string_lossy(),
@@ -151,18 +238,17 @@ pub fn rclone_upload_and_verify(
     if !bwlimit.trim().is_empty() {
         copy_cmd.args(["--bwlimit", bwlimit.trim()]);
     }
-    let copy_out = copy_cmd.output()?;
+    let copy_out = run_abortable_command(copy_cmd, abort_rx).await?;
     if !copy_out.status.success() {
         let err = redact_secrets(&String::from_utf8_lossy(&copy_out.stderr));
         return Err(anyhow!("rclone copy failed: {}", err));
     }
 
-    // Verify uploaded copy exists with matching size/checksum
     let fname = local_file
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("Invalid local filename"))?;
-    let mut check_cmd = Command::new(rclone_bin);
+    let mut check_cmd = TokioCommand::new(rclone_bin);
     check_cmd.args([
         "check",
         &local_file
@@ -174,12 +260,54 @@ pub fn rclone_upload_and_verify(
         "--include",
         fname,
     ]);
-    let check_out = check_cmd.output()?;
+    let check_out = run_abortable_command(check_cmd, abort_rx).await?;
     if !check_out.status.success() {
         let err = redact_secrets(&String::from_utf8_lossy(&check_out.stderr));
         return Err(anyhow!("rclone verification failed: {}", err));
     }
 
+    Ok(())
+}
+
+/// Uploads a Post-Event Studio output directory (`*_mastered/`) via `rclone copy` + `check`.
+async fn rclone_upload_studio_dir(
+    rclone_bin: &str,
+    local_dir: &Path,
+    remote_dir: &str,
+    bwlimit: &str,
+    abort_rx: &mut watch::Receiver<Option<String>>,
+) -> Result<()> {
+    let mut copy_cmd = TokioCommand::new(rclone_bin);
+    copy_cmd.args([
+        "copy",
+        &local_dir.to_string_lossy(),
+        remote_dir,
+        "--transfers",
+        "1",
+        "--retries",
+        "3",
+    ]);
+    if !bwlimit.trim().is_empty() {
+        copy_cmd.args(["--bwlimit", bwlimit.trim()]);
+    }
+    let copy_out = run_abortable_command(copy_cmd, abort_rx).await?;
+    if !copy_out.status.success() {
+        let err = redact_secrets(&String::from_utf8_lossy(&copy_out.stderr));
+        return Err(anyhow!("rclone studio copy failed: {}", err));
+    }
+
+    let mut check_cmd = TokioCommand::new(rclone_bin);
+    check_cmd.args([
+        "check",
+        &local_dir.to_string_lossy(),
+        remote_dir,
+        "--one-way",
+    ]);
+    let check_out = run_abortable_command(check_cmd, abort_rx).await?;
+    if !check_out.status.success() {
+        let err = redact_secrets(&String::from_utf8_lossy(&check_out.stderr));
+        return Err(anyhow!("rclone studio verification failed: {}", err));
+    }
     Ok(())
 }
 
@@ -219,7 +347,7 @@ pub async fn cmd_cloud_setup() -> Result<()> {
 
     let remote_target = if choice.is_empty() || choice == "1" {
         println!("\nLaunching `rclone config create djm-gdrive drive`...");
-        let status = Command::new("rclone")
+        let status = StdCommand::new("rclone")
             .args(["config", "create", "djm-gdrive", "drive"])
             .status()?;
         if !status.success() {
@@ -256,10 +384,13 @@ pub async fn cmd_cloud_setup() -> Result<()> {
         del.trim().to_string()
     };
 
-    // Test connectivity
     println!("Testing connectivity to '{}'...", remote_target);
-    let _ = Command::new("rclone").args(["mkdir", &remote_target]).status();
-    let test = Command::new("rclone").args(["lsd", &remote_target]).output()?;
+    let _ = StdCommand::new("rclone")
+        .args(["mkdir", &remote_target])
+        .status();
+    let test = StdCommand::new("rclone")
+        .args(["lsd", &remote_target])
+        .output()?;
     if !test.status.success() {
         warn!(
             "Could not list remote '{}': {}",
@@ -310,15 +441,31 @@ pub async fn cmd_cloud_status() -> Result<()> {
     });
 
     println!("\x1b[1m=== djm-box Cloud Auto-Upload & Disk Status ===\x1b[0m");
-    println!("Enabled:          {}", if cfg.cloud.enabled { "\x1b[32mYES\x1b[0m" } else { "\x1b[90mNO (run 'djm-box cloud setup')\x1b[0m" });
+    println!(
+        "Enabled:          {}",
+        if cfg.cloud.enabled {
+            "\x1b[32mYES\x1b[0m"
+        } else {
+            "\x1b[90mNO (run 'djm-box cloud setup')\x1b[0m"
+        }
+    );
     println!("Service State:    {}", status.state);
     println!("Remote Target:    {}", cfg.cloud.remote);
-    println!("Upload Mode:      {} (Preset: {}, {} kbps MP3)", cfg.cloud.upload_mode, cfg.cloud.mastering_preset, cfg.cloud.mp3_bitrate_kbps);
+    println!(
+        "Upload Mode:      {} (Preset: {}, {} kbps MP3)",
+        cfg.cloud.upload_mode, cfg.cloud.mastering_preset, cfg.cloud.mp3_bitrate_kbps
+    );
     println!("During Recording: {}", cfg.cloud.during_recording);
     println!("Delete Policy:    {}", cfg.cloud.delete_after_upload);
     println!("Verified Uploads: {}", ledger.verified_count());
-    println!("Free Disk:        {:.1} GB (auto-prune below {:.1} GB -> target {:.1} GB)", free_gb, cfg.storage.auto_prune_below_gb, cfg.storage.target_free_disk_gb);
-    println!("rclone Installed: {}", if rclone_available() { "✓ Yes" } else { "✗ No" });
+    println!(
+        "Free Disk:        {:.1} GB (auto-prune below {:.1} GB -> target {:.1} GB)",
+        free_gb, cfg.storage.auto_prune_below_gb, cfg.storage.target_free_disk_gb
+    );
+    println!(
+        "rclone Installed: {}",
+        if rclone_available() { "✓ Yes" } else { "✗ No" }
+    );
 
     if let Some(ref reason) = status.circuit_breaker_reason {
         println!("\x1b[33mCircuit-Breaker:  {}\x1b[0m", reason);
@@ -327,15 +474,17 @@ pub async fn cmd_cloud_status() -> Result<()> {
         println!("\x1b[31mLast Error:       {}\x1b[0m", redact_secrets(err));
     }
 
-    let kernel_warnings = inspect_kernel_throttling();
-    for w in &kernel_warnings {
+    for w in &inspect_kernel_throttling() {
         println!("\x1b[33mWarning:          {}\x1b[0m", w);
     }
     Ok(())
 }
 
-/// Runs a single safe sync cycle (respecting recording guardrails unless dry_run).
-pub async fn cmd_cloud_sync(dry_run: bool) -> Result<()> {
+/// Runs a single safe sync cycle with mid-flight abort support.
+pub async fn run_sync_cycle(
+    dry_run: bool,
+    abort_rx: &mut watch::Receiver<Option<String>>,
+) -> Result<()> {
     let cfg = AppConfig::load_or_create(&AppConfig::default_config_path())?;
     let out_dir = cfg.storage.resolved_output_dir();
     let mut ledger = CloudSyncLedger::load(&out_dir);
@@ -358,39 +507,9 @@ pub async fn cmd_cloud_sync(dry_run: bool) -> Result<()> {
     }
 
     if !dry_run && !rclone_available() {
-        return Err(anyhow!("rclone is not installed. Run 'djm-box cloud setup' for instructions."));
-    }
-
-    let mut flacs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&out_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !fname.ends_with(".flac") || fname.ends_with(".flac.part") {
-                continue;
-            }
-            if active_file.as_deref() == Some(fname) {
-                continue;
-            }
-            if fname.ends_with("_ambient.flac") && !cfg.cloud.include_ambient {
-                continue;
-            }
-            if fname.ends_with("_djm_mic.flac") && !cfg.cloud.include_djm_mic {
-                continue;
-            }
-            if ledger.is_verified(fname, &cfg.cloud.upload_mode) {
-                continue;
-            }
-            flacs.push((fname.to_string(), p));
-        }
-    }
-    flacs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    if flacs.is_empty() {
-        println!("✓ All finalized recordings are already synced for mode '{}'.", cfg.cloud.upload_mode);
-        return Ok(());
+        return Err(anyhow!(
+            "rclone is not installed. Run 'djm-box cloud setup' for instructions."
+        ));
     }
 
     let bwlimit = if is_recording && !cfg.cloud.live_bandwidth_limit.is_empty() {
@@ -399,77 +518,195 @@ pub async fn cmd_cloud_sync(dry_run: bool) -> Result<()> {
         cfg.cloud.bandwidth_limit.as_str()
     };
 
-    for (fname, path) in flacs {
-        let remote_sub = resolve_remote_folder(&cfg.cloud.remote_folder_template, &fname);
-        let remote_dir = format!("{}/{}", cfg.cloud.remote.trim_end_matches('/'), remote_sub);
-        let stem = fname.trim_end_matches(".flac");
+    let mut synced_any = false;
 
-        if dry_run {
-            println!("[dry-run] Would sync '{}' (mode={}) -> {}", fname, cfg.cloud.upload_mode, remote_dir);
-            continue;
+    // 1. Handle `studio_outputs` or `all` (*_mastered directories)
+    if matches!(cfg.cloud.upload_mode.as_str(), "studio_outputs" | "all") {
+        if let Ok(entries) = std::fs::read_dir(&out_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(dname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !dname.ends_with("_mastered") {
+                    continue;
+                }
+                if ledger.is_verified(dname, "studio_outputs") {
+                    continue;
+                }
+                let remote_dir = format!(
+                    "{}/studio/{}",
+                    cfg.cloud.remote.trim_end_matches('/'),
+                    dname
+                );
+                if dry_run {
+                    println!("[dry-run] Would sync studio directory '{}' -> {}", dname, remote_dir);
+                    synced_any = true;
+                    continue;
+                }
+                info!("Uploading Post-Event Studio directory '{}' -> {}...", dname, remote_dir);
+                rclone_upload_studio_dir("rclone", &p, &remote_dir, bwlimit, abort_rx).await?;
+                ledger.mark_verified(VerifiedUploadRecord {
+                    local_filename: dname.to_string(),
+                    remote_path: remote_dir.clone(),
+                    upload_mode: "studio_outputs".to_string(),
+                    local_size_bytes: 0,
+                    checksum: None,
+                    verified: true,
+                    verified_at_rfc3339: Utc::now().to_rfc3339(),
+                    is_raw_lossless: false,
+                    is_mastered_mp3: false,
+                });
+                ledger.save_atomic(&out_dir)?;
+                synced_any = true;
+                println!("✓ Verified studio upload: {} -> {}", dname, remote_dir);
+            }
         }
+    }
 
-        let needs_mp3 = matches!(cfg.cloud.upload_mode.as_str(), "mastered_mp3" | "all");
-        let needs_raw = matches!(cfg.cloud.upload_mode.as_str(), "raw_flac" | "all");
+    // 2. Handle recording segments (`mastered_mp3` | `raw_flac` | `all`)
+    if matches!(
+        cfg.cloud.upload_mode.as_str(),
+        "mastered_mp3" | "raw_flac" | "all"
+    ) {
+        let mut flacs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&out_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !fname.ends_with(".flac") || fname.ends_with(".flac.part") {
+                    continue;
+                }
+                if active_file.as_deref() == Some(fname) {
+                    continue;
+                }
+                if fname.ends_with("_ambient.flac") && !cfg.cloud.include_ambient {
+                    continue;
+                }
+                if fname.ends_with("_djm_mic.flac") && !cfg.cloud.include_djm_mic {
+                    continue;
+                }
+                if !cfg.cloud.include_warmups && is_warmup_segment(&p) {
+                    continue;
+                }
+                if ledger.is_verified(fname, &cfg.cloud.upload_mode) {
+                    continue;
+                }
+                flacs.push((fname.to_string(), p));
+            }
+        }
+        flacs.sort_by(|a, b| a.0.cmp(&b.0));
 
-        if needs_mp3 {
-            if is_recording && cfg.cloud.during_recording == "upload_only" {
-                info!("Deferring ffmpeg mastering of '{}' until recording stops (during_recording='upload_only')", fname);
+        for (fname, path) in flacs {
+            let remote_sub = resolve_remote_folder(&cfg.cloud.remote_folder_template, &fname);
+            let remote_dir = format!(
+                "{}/{}",
+                cfg.cloud.remote.trim_end_matches('/'),
+                remote_sub
+            );
+            let stem = fname.trim_end_matches(".flac");
+
+            if dry_run {
+                println!(
+                    "[dry-run] Would sync '{}' (mode={}) -> {}",
+                    fname, cfg.cloud.upload_mode, remote_dir
+                );
+                synced_any = true;
                 continue;
             }
-            let mp3_path = out_dir
-                .join(".cloud_cache")
-                .join(format!("{}_mastered.mp3", stem));
-            info!("Auto-mastering '{}' -> '{}' (preset={})...", fname, mp3_path.display(), cfg.cloud.mastering_preset);
-            render_auto_mastered_mp3(
-                &path,
-                &mp3_path,
-                &cfg.cloud.mastering_preset,
-                cfg.cloud.mp3_bitrate_kbps,
-                is_recording,
-            )?;
-            rclone_upload_and_verify("rclone", &mp3_path, &remote_dir, bwlimit)?;
-            let sz = std::fs::metadata(&mp3_path).map(|m| m.len()).unwrap_or(0);
-            ledger.mark_verified(VerifiedUploadRecord {
-                local_filename: fname.clone(),
-                remote_path: format!("{}/{}_mastered.mp3", remote_dir, stem),
-                upload_mode: cfg.cloud.upload_mode.clone(),
-                local_size_bytes: sz,
-                checksum: None,
-                verified: true,
-                verified_at_rfc3339: Utc::now().to_rfc3339(),
-                is_raw_lossless: needs_raw,
-                is_mastered_mp3: true,
-            });
-        }
 
-        if needs_raw {
-            info!("Uploading raw FLAC '{}' -> {}...", fname, remote_dir);
-            rclone_upload_and_verify("rclone", &path, &remote_dir, bwlimit)?;
-            let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            ledger.mark_verified(VerifiedUploadRecord {
-                local_filename: fname.clone(),
-                remote_path: format!("{}/{}", remote_dir, fname),
-                upload_mode: cfg.cloud.upload_mode.clone(),
-                local_size_bytes: sz,
-                checksum: None,
-                verified: true,
-                verified_at_rfc3339: Utc::now().to_rfc3339(),
-                is_raw_lossless: true,
-                is_mastered_mp3: needs_mp3,
-            });
-        }
+            let needs_mp3 = matches!(cfg.cloud.upload_mode.as_str(), "mastered_mp3" | "all");
+            let needs_raw = matches!(cfg.cloud.upload_mode.as_str(), "raw_flac" | "all");
 
-        // Upload matching .log and _prodj.jsonl sidecars if present
-        for suffix in [".log", "_prodj.jsonl"] {
-            let sidecar = out_dir.join(format!("{}{}", stem, suffix));
-            if sidecar.exists() {
-                let _ = rclone_upload_and_verify("rclone", &sidecar, &remote_dir, bwlimit);
+            if needs_mp3 {
+                if is_recording && cfg.cloud.during_recording == "upload_only" {
+                    info!(
+                        "Deferring ffmpeg mastering of '{}' until recording stops (during_recording='upload_only')",
+                        fname
+                    );
+                    continue;
+                }
+                let mp3_path = out_dir
+                    .join(".cloud_cache")
+                    .join(format!("{}_mastered.mp3", stem));
+                info!(
+                    "Auto-mastering '{}' -> '{}' (preset={})...",
+                    fname,
+                    mp3_path.display(),
+                    cfg.cloud.mastering_preset
+                );
+                render_auto_mastered_mp3(
+                    &path,
+                    &mp3_path,
+                    &cfg.cloud.mastering_preset,
+                    cfg.cloud.mp3_bitrate_kbps,
+                    is_recording,
+                    abort_rx,
+                )
+                .await?;
+                rclone_upload_and_verify("rclone", &mp3_path, &remote_dir, bwlimit, abort_rx)
+                    .await?;
+                let sz = std::fs::metadata(&mp3_path).map(|m| m.len()).unwrap_or(0);
+                ledger.mark_verified(VerifiedUploadRecord {
+                    local_filename: fname.clone(),
+                    remote_path: format!("{}/{}_mastered.mp3", remote_dir, stem),
+                    upload_mode: cfg.cloud.upload_mode.clone(),
+                    local_size_bytes: sz,
+                    checksum: None,
+                    verified: true,
+                    verified_at_rfc3339: Utc::now().to_rfc3339(),
+                    is_raw_lossless: needs_raw,
+                    is_mastered_mp3: true,
+                });
             }
-        }
 
-        ledger.save_atomic(&out_dir)?;
-        println!("✓ Verified upload: {} -> {}", fname, remote_dir);
+            if needs_raw {
+                info!("Uploading raw FLAC '{}' -> {}...", fname, remote_dir);
+                rclone_upload_and_verify("rclone", &path, &remote_dir, bwlimit, abort_rx).await?;
+                let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                ledger.mark_verified(VerifiedUploadRecord {
+                    local_filename: fname.clone(),
+                    remote_path: format!("{}/{}", remote_dir, fname),
+                    upload_mode: cfg.cloud.upload_mode.clone(),
+                    local_size_bytes: sz,
+                    checksum: None,
+                    verified: true,
+                    verified_at_rfc3339: Utc::now().to_rfc3339(),
+                    is_raw_lossless: true,
+                    is_mastered_mp3: needs_mp3,
+                });
+            }
+
+            for suffix in [".log", "_prodj.jsonl"] {
+                let sidecar = out_dir.join(format!("{}{}", stem, suffix));
+                if sidecar.exists() {
+                    let _ = rclone_upload_and_verify(
+                        "rclone",
+                        &sidecar,
+                        &remote_dir,
+                        bwlimit,
+                        abort_rx,
+                    )
+                    .await;
+                }
+            }
+
+            ledger.save_atomic(&out_dir)?;
+            synced_any = true;
+            println!("✓ Verified upload: {} -> {}", fname, remote_dir);
+        }
+    }
+
+    if !synced_any {
+        println!(
+            "✓ All finalized recordings are already synced for mode '{}'.",
+            cfg.cloud.upload_mode
+        );
     }
 
     if !dry_run {
@@ -479,14 +716,21 @@ pub async fn cmd_cloud_sync(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Runs safe local pruning according to `.cloud_sync_state.json`, `delete_after_upload`, and `auto_prune_below_gb`.
+pub async fn cmd_cloud_sync(dry_run: bool) -> Result<()> {
+    let (_tx, mut rx) = watch::channel(None);
+    run_sync_cycle(dry_run, &mut rx).await
+}
+
+/// Runs safe local pruning according to `.cloud_sync_state.json`, `delete_after_upload`, `retention_days`, and `auto_prune_below_gb`.
 pub async fn cmd_cloud_prune(dry_run: bool) -> Result<()> {
     let cfg = AppConfig::load_or_create(&AppConfig::default_config_path())?;
     let out_dir = cfg.storage.resolved_output_dir();
     let ledger = CloudSyncLedger::load(&out_dir);
     let free_gb = free_disk_gb(&out_dir);
     let telemetry = read_latest_daemon_telemetry().await;
-    let active_fname = telemetry.as_ref().and_then(|t| t.active_filename.as_deref().map(str::to_string));
+    let active_fname = telemetry
+        .as_ref()
+        .and_then(|t| t.active_filename.as_deref().map(str::to_string));
 
     let plan = plan_pruning(
         &out_dir,
@@ -502,19 +746,20 @@ pub async fn cmd_cloud_prune(dry_run: bool) -> Result<()> {
     }
 
     if plan.files_to_delete.is_empty() {
-        println!("✓ No verified files eligible for pruning (free disk: {:.1} GB).", free_gb);
+        println!(
+            "✓ No verified files eligible for pruning (free disk: {:.1} GB).",
+            free_gb
+        );
         return Ok(());
     }
 
     for path in &plan.files_to_delete {
         if dry_run {
             println!("[dry-run] Would delete verified file: {}", path.display());
+        } else if let Err(e) = std::fs::remove_file(path) {
+            warn!("Failed to remove {}: {}", path.display(), e);
         } else {
-            if let Err(e) = std::fs::remove_file(path) {
-                warn!("Failed to remove {}: {}", path.display(), e);
-            } else {
-                println!("✓ Pruned verified file: {}", path.display());
-            }
+            println!("✓ Pruned verified file: {}", path.display());
         }
     }
     println!(
@@ -526,9 +771,7 @@ pub async fn cmd_cloud_prune(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Pre-gig hardware verification (`djm-box cloud selftest`):
-/// Inspects kernel I/O scheduler & cgroup delegation, measures idle recording ring-buffer baseline,
-/// and evaluates whether `during_recording` is safe on this host.
+/// Pre-gig hardware verification (`djm-box cloud selftest`)
 pub async fn cmd_cloud_selftest() -> Result<()> {
     println!("\x1b[1m=== djm-box Cloud Live-Recording Self-Test ===\x1b[0m");
     let cfg = AppConfig::load_or_create(&AppConfig::default_config_path())?;
@@ -548,7 +791,10 @@ pub async fn cmd_cloud_selftest() -> Result<()> {
         return Ok(());
     };
 
-    println!("Measuring 5s idle baseline from djm-daemon (mixer: {})...", t0.mixer_model);
+    println!(
+        "Measuring 5s idle baseline from djm-daemon (mixer: {})...",
+        t0.mixer_model
+    );
     let mut baseline_peak = t0.ring_buffer_peak_pct;
     let init_xruns = t0.xrun_count;
     let init_overruns = t0.ring_overrun_count;
@@ -559,15 +805,29 @@ pub async fn cmd_cloud_selftest() -> Result<()> {
         }
     }
 
-    // Run a short controlled single-threaded ffmpeg workload (synthetic 15s tone -> MP3) while monitoring health
     println!("Running controlled single-threaded ffmpeg stress check (Nice=19, -threads 1)...");
     let tmp_mp3 = std::env::temp_dir().join(format!("djm_selftest_{}.mp3", std::process::id()));
-    let status = Command::new("nice")
+    let status = StdCommand::new("nice")
         .args([
-            "-n", "19", "ffmpeg", "-y", "-nostats", "-loglevel", "error",
-            "-threads", "1", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=96000:duration=15",
-            "-af", "highpass=f=25,loudnorm=I=-14:TP=-1:LRA=11",
-            "-c:a", "libmp3lame", "-b:a", "320k",
+            "-n",
+            "19",
+            "ffmpeg",
+            "-y",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=96000:duration=15",
+            "-af",
+            "highpass=f=25,loudnorm=I=-14:TP=-1:LRA=11",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
             &tmp_mp3.to_string_lossy(),
         ])
         .status();
@@ -587,14 +847,23 @@ pub async fn cmd_cloud_selftest() -> Result<()> {
 
     println!("Baseline Peak Ring Fill:  {}%", baseline_peak);
     println!("Loaded Peak Ring Fill:    {}%", t1.ring_buffer_peak_pct);
-    println!("Delta Xruns / Overruns:   +{} / +{}", t1.xrun_count.saturating_sub(init_xruns), t1.ring_overrun_count.saturating_sub(init_overruns));
+    println!(
+        "Delta Xruns / Overruns:   +{} / +{}",
+        t1.xrun_count.saturating_sub(init_xruns),
+        t1.ring_overrun_count.saturating_sub(init_overruns)
+    );
     match (status, trip) {
         (Ok(s), None) if s.success() => {
             println!("\x1b[32;1m✓ PASS: Hardware maintained clean audio headroom under load.\x1b[0m");
-            println!("  Recommendation: `during_recording = \"upload_only\"` is safe on this machine.");
+            println!(
+                "  Recommendation: `during_recording = \"upload_only\"` is safe on this machine."
+            );
         }
         (_, Some(reason)) => {
-            println!("\x1b[31;1m✗ FAIL: Circuit-breaker would trip — {}\x1b[0m", reason);
+            println!(
+                "\x1b[31;1m✗ FAIL: Circuit-breaker would trip — {}\x1b[0m",
+                reason
+            );
             println!("  Recommendation: Keep `during_recording = \"off\"` on this machine.");
         }
         _ => {
@@ -605,27 +874,72 @@ pub async fn cmd_cloud_selftest() -> Result<()> {
 }
 
 /// Fault-isolated background daemon (`djm-box-sync.service` -> `djm-box cloud daemon`)
+/// Continuously monitors `djm-daemon` telemetry in a background task to:
+/// 1. Measure a 15 s idle recording ring-buffer baseline before permitting live sync, and
+/// 2. Immediately abort any running `ffmpeg`/`rclone` child process group if recording starts
+///    (when `during_recording == "off"`) or if the audio-health circuit-breaker trips.
 pub async fn cmd_cloud_daemon() -> Result<()> {
     info!("Starting djm-box cloud sync daemon...");
     let status_path = default_sync_status_path();
     let mut last_recording_ended: Option<Instant> = None;
+    let mut recording_started_at: Option<Instant> = None;
+    let mut recording_baseline_peak: u8 = 0;
     let mut was_recording = false;
     let mut circuit_tripped_for_session = false;
     let mut circuit_reason: Option<String> = None;
+
+    // Continuous telemetry stream from djm-daemon
+    let (telem_tx, telem_rx) = watch::channel::<Option<Telemetry>>(None);
+    tokio::spawn(async move {
+        let sock = default_socket_path();
+        loop {
+            match UnixStream::connect(&sock).await {
+                Ok(stream) => {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Ok(t) = serde_json::from_str::<Telemetry>(&line) {
+                            let _ = telem_tx.send(Some(t));
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = telem_tx.send(None);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    });
 
     loop {
         let cfg = AppConfig::load_or_create(&AppConfig::default_config_path()).unwrap_or_default();
         let out_dir = cfg.storage.resolved_output_dir();
         let ledger = CloudSyncLedger::load(&out_dir);
         let free_gb = free_disk_gb(&out_dir);
-        let telemetry = read_latest_daemon_telemetry().await;
+        let telemetry = telem_rx.borrow().clone();
         let is_recording = telemetry
             .as_ref()
             .map(|t| t.state == RecordingState::Recording)
             .unwrap_or(false);
 
-        if was_recording && !is_recording {
+        if is_recording && !was_recording {
+            recording_started_at = Some(Instant::now());
+            recording_baseline_peak = telemetry
+                .as_ref()
+                .map(|t| t.ring_buffer_peak_pct)
+                .unwrap_or(0);
+        } else if is_recording {
+            if let Some(started) = recording_started_at {
+                if started.elapsed() < Duration::from_secs(15) {
+                    if let Some(ref t) = telemetry {
+                        recording_baseline_peak =
+                            recording_baseline_peak.max(t.ring_buffer_peak_pct);
+                    }
+                }
+            }
+        } else if was_recording && !is_recording {
             last_recording_ended = Some(Instant::now());
+            recording_started_at = None;
+            recording_baseline_peak = 0;
             circuit_tripped_for_session = false;
             circuit_reason = None;
         }
@@ -647,11 +961,18 @@ pub async fn cmd_cloud_daemon() -> Result<()> {
             ..Default::default()
         };
 
+        let baseline_ready = !is_recording
+            || recording_started_at
+                .map(|s| s.elapsed() >= Duration::from_secs(15))
+                .unwrap_or(false);
+
         if !cfg.cloud.enabled {
             status.state = "disabled".to_string();
         } else if !HotspotControl::has_active_network() {
             status.state = "offline".to_string();
-        } else if is_recording && (cfg.cloud.during_recording == "off" || circuit_tripped_for_session) {
+        } else if is_recording
+            && (cfg.cloud.during_recording == "off" || circuit_tripped_for_session || !baseline_ready)
+        {
             status.state = if circuit_tripped_for_session {
                 "tripped".to_string()
             } else {
@@ -664,39 +985,63 @@ pub async fn cmd_cloud_daemon() -> Result<()> {
         {
             status.state = "paused_recording".to_string();
         } else {
+            // Launch live mid-flight abort watchdog alongside sync cycle
+            let (abort_tx, mut abort_rx) = watch::channel::<Option<String>>(None);
+            let mut watch_telem = telem_rx.clone();
+            let during_rec = cfg.cloud.during_recording.clone();
+            let margin = cfg.cloud.live_ring_fill_margin_pct;
+            let ceiling = cfg.cloud.hard_ring_fill_ceiling_pct;
             let init_xruns = telemetry.as_ref().map(|t| t.xrun_count).unwrap_or(0);
             let init_overruns = telemetry.as_ref().map(|t| t.ring_overrun_count).unwrap_or(0);
-            let baseline_peak = telemetry.as_ref().map(|t| t.ring_buffer_peak_pct).unwrap_or(0);
+            let baseline_snap = recording_baseline_peak;
+
+            let watchdog = tokio::spawn(async move {
+                while watch_telem.changed().await.is_ok() {
+                    let Some(t) = watch_telem.borrow().clone() else {
+                        continue;
+                    };
+                    if t.state == RecordingState::Recording {
+                        if during_rec == "off" {
+                            let _ = abort_tx.send(Some(
+                                "Live recording started while during_recording='off'".to_string(),
+                            ));
+                            break;
+                        }
+                        if let Some(reason) = evaluate_live_health_trip(
+                            init_xruns,
+                            t.xrun_count,
+                            init_overruns,
+                            t.ring_overrun_count,
+                            baseline_snap,
+                            t.ring_buffer_peak_pct,
+                            margin,
+                            ceiling,
+                        ) {
+                            let _ = abort_tx.send(Some(reason));
+                            break;
+                        }
+                    }
+                }
+            });
 
             status.state = "uploading".to_string();
             let _ = status.save_atomic(&status_path);
 
-            if let Err(e) = cmd_cloud_sync(false).await {
+            let sync_res = run_sync_cycle(false, &mut abort_rx).await;
+            watchdog.abort();
+
+            let aborted_reason = abort_rx.borrow().clone();
+            if let Some(reason) = aborted_reason {
+                warn!("Cloud sync aborted by live audio watchdog: {}", reason);
+                circuit_tripped_for_session = true;
+                circuit_reason = Some(reason.clone());
+                status.state = "tripped".to_string();
+                status.circuit_breaker_reason = Some(reason);
+            } else if let Err(e) = sync_res {
                 status.state = "error".to_string();
                 status.last_error = Some(redact_secrets(&e.to_string()));
             } else {
                 status.state = "idle".to_string();
-            }
-
-            if is_recording {
-                if let Some(after_t) = read_latest_daemon_telemetry().await {
-                    if let Some(reason) = evaluate_live_health_trip(
-                        init_xruns,
-                        after_t.xrun_count,
-                        init_overruns,
-                        after_t.ring_overrun_count,
-                        baseline_peak,
-                        after_t.ring_buffer_peak_pct,
-                        cfg.cloud.live_ring_fill_margin_pct,
-                        cfg.cloud.hard_ring_fill_ceiling_pct,
-                    ) {
-                        warn!("Cloud sync circuit-breaker tripped: {}", reason);
-                        circuit_tripped_for_session = true;
-                        circuit_reason = Some(reason.clone());
-                        status.state = "tripped".to_string();
-                        status.circuit_breaker_reason = Some(reason);
-                    }
-                }
             }
         }
 
@@ -704,6 +1049,89 @@ pub async fn cmd_cloud_daemon() -> Result<()> {
         status.updated_at_rfc3339 = Utc::now().to_rfc3339();
         let _ = status.save_atomic(&status_path);
 
-        tokio::time::sleep(Duration::from_secs(cfg.cloud.check_interval_secs.max(10))).await;
+        let sleep_secs = if is_recording && !baseline_ready {
+            3
+        } else {
+            cfg.cloud.check_interval_secs.max(10)
+        };
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_remote_folder_template() {
+        let folder = resolve_remote_folder(
+            "{date}_{mixer}",
+            "Pioneer_DJM-V10_2026-12-27_23-00-00_pt01.flac",
+        );
+        assert_eq!(folder, "2026-12-27_Pioneer_DJM-V10");
+    }
+
+    #[tokio::test]
+    async fn test_run_abortable_command_kills_process_group_mid_flight() {
+        let (abort_tx, mut abort_rx) = watch::channel::<Option<String>>(None);
+        let mut cmd = TokioCommand::new("sleep");
+        cmd.arg("30");
+
+        let start = Instant::now();
+        let aborter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = abort_tx.send(Some("Test audio xrun trip".to_string()));
+        });
+
+        let res = run_abortable_command(cmd, &mut abort_rx).await;
+        aborter.await.unwrap();
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("Test audio xrun trip"));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "Process group must abort immediately, not wait 30s"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rclone_upload_and_verify_with_mock_script() {
+        let tmp = std::env::temp_dir().join(format!("djm_rclone_mock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mock_rclone = tmp.join("mock_rclone.sh");
+        let log_file = tmp.join("invocations.log");
+        std::fs::write(
+            &mock_rclone,
+            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log_file.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let dummy_flac = tmp.join("test_pt01.flac");
+        std::fs::write(&dummy_flac, b"fLaC").unwrap();
+
+        let (_tx, mut rx) = watch::channel(None);
+        rclone_upload_and_verify(
+            &mock_rclone.to_string_lossy(),
+            &dummy_flac,
+            "gdrive:DJM-Test/2026-12-27",
+            "2M",
+            &mut rx,
+        )
+        .await
+        .expect("mock rclone upload + check");
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("copy"));
+        assert!(logged.contains("--bwlimit 2M"));
+        assert!(logged.contains("check"));
+        assert!(logged.contains("--one-way"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

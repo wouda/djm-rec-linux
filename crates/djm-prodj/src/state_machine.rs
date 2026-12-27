@@ -74,7 +74,11 @@ impl ParticipationStateMachine {
 
         // 1. Check claim packets on port 50000 (stages 0x00, 0x02, 0x04 at offset 0x0A)
         if buf.len() >= 0x25 && matches!(buf[0x0A], 0x00 | 0x02 | 0x04) {
-            let claimed_number = buf[0x24];
+            let claimed_number = if buf[0x0A] == 0x02 && buf.len() > 0x2E {
+                buf[0x2E]
+            } else {
+                buf[0x24]
+            };
             if let ParticipationState::ActiveVirtualPlayer { player_number, .. } = self.state {
                 if player_number == claimed_number {
                     // Physical device claims our slot: release immediately without contesting!
@@ -200,8 +204,8 @@ impl ParticipationStateMachine {
                 StateMachineAction::None
             }
             ParticipationState::ActiveVirtualPlayer { player_number, .. } => {
-                // Keepalive broadcast every 280 ms
-                if now_ms.saturating_sub(self.last_keepalive_sent_ms) >= 280 {
+                // Real Pro DJ Link keep-alive broadcast every 1500 ms (per VirtualCdj.java)
+                if now_ms.saturating_sub(self.last_keepalive_sent_ms) >= 1500 {
                     self.last_keepalive_sent_ms = now_ms;
                     StateMachineAction::BroadcastKeepalive { player_number }
                 } else {

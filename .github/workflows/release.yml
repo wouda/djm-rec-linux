@@ -36,7 +36,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libflac-dev libogg-dev pkg-config
+          sudo apt-get install -y libasound2-dev libflac-dev libogg-dev pkg-config ffmpeg
 
       - name: Run workspace tests
         if: matrix.arch == 'x86_64'
@@ -139,7 +139,7 @@ jobs:
             exit 1
           fi
           set -e
-          TAG_NAME="${GITHUB_REF_NAME:-v0.2.8}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.3.0-rc.1}"
           APK_NAME="djm-box-companion-${TAG_NAME}.apk"
           APK_PATH=$(find build -name "*.apk" -type f | head -n 1)
           if [ -z "$APK_PATH" ]; then

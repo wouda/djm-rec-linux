@@ -20,7 +20,7 @@
 - [x] 3.1 Add `GET /api/cloud/status`, `POST /api/cloud/sync` (409 while recording), and `POST /api/cloud/retry` to `djm-remote` with API tests
 - [x] 3.2 Add Cloud Sync panel (remote, profile, progress bar, disk headroom, Sync Now / Retry buttons) to `crates/djm-remote/assets/dashboard.html`
 - [x] 3.3 Add compact Cloud Sync status badge to `crates/djm-tui`
-- [ ] 3.4 Add `CloudSyncStatus` model, API calls, and Dashboard Cloud Sync card with widget tests to `flutter_app`
+- [x] 3.4 Add `CloudSyncStatus` model, API calls, and Dashboard Cloud Sync card with widget tests to `flutter_app`
 
 ## 4. Documentation & Verification
 

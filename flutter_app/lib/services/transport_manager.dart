@@ -8,6 +8,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/command.dart';
 import '../models/pairing_info.dart';
 import '../models/telemetry.dart';
+import '../models/cloud.dart';
 import '../models/prodj.dart';
 import '../models/studio.dart';
 
@@ -540,6 +541,46 @@ class TransportManager extends ChangeNotifier {
       notifyListeners();
       _reconnectTimer?.cancel();
       _reconnectTimer = Timer(const Duration(seconds: 1), _connectPriorityChain);
+    }
+  }
+
+  Future<CloudSyncStatus?> fetchCloudStatus() async {
+    try {
+      final uri = Uri.parse(
+        '$apiBaseUrl/api/cloud/status?token=${Uri.encodeComponent(authToken)}',
+      );
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 3);
+      final req = await client.getUrl(uri);
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      if (resp.statusCode == 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        client.close();
+        return CloudSyncStatus.fromJson(
+          json.decode(body) as Map<String, dynamic>,
+        );
+      }
+      client.close();
+    } catch (e) {
+      debugPrint("Failed to fetch cloud sync status: $e");
+    }
+    return null;
+  }
+
+  Future<bool> triggerCloudSync() async {
+    try {
+      final uri = Uri.parse(
+        '$apiBaseUrl/api/cloud/sync?token=${Uri.encodeComponent(authToken)}',
+      );
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 3);
+      final req = await client.postUrl(uri);
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      client.close();
+      return resp.statusCode == 200;
+    } catch (e) {
+      debugPrint("Failed to trigger cloud sync: $e");
+      return false;
     }
   }
 

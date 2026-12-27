@@ -21,8 +21,8 @@ This document records protocol observations, packet captures, and hardware behav
 
 All Pro DJ Link UDP packets share a 10-byte magic header:
 ```
-Hex:    51 73 70 74 31 57 6d 6a 51 73
-ASCII:  Q  s  p  t  1  W  m  j  Q  s
+Hex:    51 73 70 74 31 57 6d 4a 4f 4c
+ASCII:  Q  s  p  t  1  W  m  J  O  L
 ```
 Following the magic header (Deep Symmetry `beat-link` / *dysentery* layout):
 - `Offset 0x0A` (1 byte): Packet type (`0x06` Keep-Alive, `0x00`/`0x02`/`0x04` Claim stages, `0x03` Mixer On-Air, `0x0A` CDJ Status, `0x29` Mixer Status, `0x05`/`0x06` Media Query/Response)

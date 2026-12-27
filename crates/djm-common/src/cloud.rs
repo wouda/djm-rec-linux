@@ -167,13 +167,55 @@ impl CloudSyncStatus {
     }
 }
 
-/// Redacts potential OAuth tokens, bearer headers, and passwords from error/log messages.
+/// Redacts potential OAuth tokens, bearer headers, and passwords case-insensitively
+/// while preserving surrounding error context.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = input.to_string();
-    for key in ["access_token", "refresh_token", "token", "password", "secret", "Authorization"] {
-        if let Some(idx) = out.find(key) {
-            let prefix = &out[..idx + key.len()];
-            out = format!("{}=[REDACTED]", prefix);
+    for key in [
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+    ] {
+        let mut search_from = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel_idx) = lower[search_from..].find(key) else {
+                break;
+            };
+            let idx = search_from + rel_idx;
+            let after_key = idx + key.len();
+            let rest = &out[after_key..];
+            // Check for `=value`, `: value`, or `":"value"` separators
+            let sep_len = if rest.starts_with("\":\"") {
+                3
+            } else if rest.starts_with("\": \"") {
+                4
+            } else if rest.starts_with('=') || rest.starts_with(':') {
+                let mut l = 1;
+                while rest.as_bytes().get(l) == Some(&b' ') {
+                    l += 1;
+                }
+                l
+            } else {
+                search_from = after_key;
+                continue;
+            };
+
+            let val_start = after_key + sep_len;
+            if out[val_start..].starts_with("[REDACTED]") {
+                search_from = val_start + 10;
+                continue;
+            }
+            let val_end = out[val_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | '&' | ';'))
+                .map(|p| val_start + p)
+                .unwrap_or(out.len());
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            search_from = val_start + 10;
         }
     }
     out
@@ -294,7 +336,34 @@ pub fn plan_pruning(
         }
     }
 
-    // 3. Low-disk auto-prune when free_disk_gb < auto_prune_below_gb
+    // 3. Optional age-based pruning (retention_days > 0) for verified-eligible files only
+    if storage_cfg.retention_days > 0 {
+        let max_age = std::time::Duration::from_secs(storage_cfg.retention_days as u64 * 86_400);
+        let now_sys = std::time::SystemTime::now();
+        for (fname, path, sz) in &flac_candidates {
+            if files_to_delete.contains(path) {
+                continue;
+            }
+            let can_prune = ledger.has_verified_raw(fname)
+                || (cloud_cfg.delete_after_upload == "replace_raw_with_mp3"
+                    && ledger.has_verified_mp3(fname));
+            if !can_prune {
+                continue;
+            }
+            let is_old = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                .map(|age| age >= max_age)
+                .unwrap_or(false);
+            if is_old {
+                files_to_delete.push(path.clone());
+                bytes_to_reclaim += *sz;
+            }
+        }
+    }
+
+    // 4. Low-disk auto-prune when free_disk_gb < auto_prune_below_gb
     if storage_cfg.auto_prune_below_gb > 0.0 && free_disk_gb < storage_cfg.auto_prune_below_gb {
         let target_bytes = ((storage_cfg.target_free_disk_gb - free_disk_gb).max(0.0)
             * 1024.0
@@ -464,9 +533,16 @@ mod tests {
 
     #[test]
     fn test_redact_secrets() {
-        let msg = "rclone failed: access_token=ya29.supersecretvalue";
+        let msg = "rclone failed: Access_Token=ya29.supersecretvalue while uploading (retry later)";
         let clean = redact_secrets(msg);
         assert!(!clean.contains("ya29"));
         assert!(clean.contains("[REDACTED]"));
+        assert!(clean.contains("while uploading (retry later)"));
+
+        let json_msg = r#"{"refresh_token":"1//abc999","error":"expired"}"#;
+        let clean_json = redact_secrets(json_msg);
+        assert!(!clean_json.contains("abc999"));
+        assert!(clean_json.contains("[REDACTED]"));
+        assert!(clean_json.contains("expired"));
     }
 }

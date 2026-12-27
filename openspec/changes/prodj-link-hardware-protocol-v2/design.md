@@ -4,7 +4,7 @@
 
 > **Hardware verification gate**: Offsets below are cross-checked against Deep Symmetry's `beat-link` source (`DeviceAnnouncement.java`, `CdjStatus.java`, `MixerStatus.java`), and **MUST be verified against a real `.prodjcap` capture from physical hardware (DJM-V10 / DJM-A9 / CDJ-3000) captured in Task 1 before finalizing parsers.**
 
-All Pro DJ Link UDP packets begin with the 10-byte magic header `Qspt1WmjQs` (`0x00..0x09`), followed immediately by the **packet type byte at `0x0A`**:
+All Pro DJ Link UDP packets begin with the 10-byte magic header `Qspt1WmJOL` (`0x51 0x73 0x70 0x74 0x31 0x57 0x6d 0x4a 0x4f 0x4c`, offsets `0x00..0x09`), followed immediately by the **packet type byte at `0x0A`**:
 
 ### UDP Port 50000 — Discovery, Keep-Alive & Virtual Player Claim
 - **Keep-Alive (`0x0A == 0x06`, length `0x36` / 54 bytes)**:

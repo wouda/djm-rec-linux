@@ -493,6 +493,7 @@ dependencies = [
  "clap",
  "djm-common",
  "djm-prodj",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",

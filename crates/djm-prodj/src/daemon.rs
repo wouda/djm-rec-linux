@@ -20,6 +20,7 @@ use crate::broadcaster::ProDjBroadcaster;
 use crate::dbserver::fetch_track_metadata_from_dbserver;
 use crate::metadata::{MetadataResolver, ResolvedTrackMetadata};
 use crate::net::{list_ipv4_interfaces, select_prodj_interface, ProDjInterface};
+use crate::nfs::probe_cdj_nfs_ports;
 use crate::protocol::{
     build_claim_stage_packet, build_keepalive_packet, build_media_query_packet, has_valid_magic,
     parse_announce_packet, parse_cdj_status_packet, parse_media_response_packet,
@@ -162,9 +163,11 @@ impl ProDjDaemon {
         let mut resolver = MetadataResolver::new();
         let mut selected_iface: Option<ProDjInterface> = None;
         let mut in_flight_queries: HashSet<(u8, u32)> = HashSet::new();
+        let mut failed_query_cooldown: HashMap<(u8, u32), Instant> = HashMap::new();
+        let mut probed_nfs_peers: HashSet<Ipv4Addr> = HashSet::new();
         let mut queried_media_slots: HashSet<(u8, u8)> = HashSet::new();
         let mut active_media_map: HashMap<String, ProDjUsbMedia> = HashMap::new();
-        let (meta_tx, mut meta_rx) = mpsc::channel::<(u8, ResolvedTrackMetadata)>(64);
+        let (meta_tx, mut meta_rx) = mpsc::channel::<(u8, u32, Option<ResolvedTrackMetadata>)>(64);
 
         // 5. UDP sockets (ports 50000 announce/claim, 50001 beat/on-air, 50002 status/media)
         let announce_sock = if !self.config.mock {
@@ -225,9 +228,15 @@ impl ProDjDaemon {
 
         while self.running.load(Ordering::Relaxed) {
             tokio::select! {
-                Some((src_player, meta)) = meta_rx.recv() => {
-                    in_flight_queries.remove(&(src_player, meta.rekordbox_id));
-                    resolver.cache_dbserver_track(src_player, meta);
+                Some((src_player, tid, maybe_meta)) = meta_rx.recv() => {
+                    in_flight_queries.remove(&(src_player, tid));
+                    if let Some(meta) = maybe_meta {
+                        failed_query_cooldown.remove(&(src_player, tid));
+                        resolver.cache_dbserver_track(src_player, meta);
+                    } else {
+                        // Allow retry after 10s cooldown instead of permanently leaking in_flight_queries
+                        failed_query_cooldown.insert((src_player, tid), Instant::now());
+                    }
                 }
 
                 _ = tick_interval.tick() => {
@@ -518,21 +527,29 @@ impl ProDjDaemon {
                                 }
 
                                 // Async Pioneer dbserver track metadata query (TCP 12523 -> dynamic port)
+                                let cooldown_ok = failed_query_cooldown
+                                    .get(&(src_player, cdj_stat.rekordbox_track_id))
+                                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                                    .unwrap_or(true);
+
                                 if cdj_stat.rekordbox_track_id > 0
+                                    && cooldown_ok
                                     && resolver.resolve_track(src_player, cdj_stat.rekordbox_track_id).is_none()
                                     && in_flight_queries.insert((src_player, cdj_stat.rekordbox_track_id))
                                 {
+                                    let target_ip = sm
+                                        .inventory
+                                        .devices
+                                        .get(&src_player)
+                                        .map(|d| d.ip_address)
+                                        .unwrap_or(ipv4);
+
                                     if let Some(our_p) = sm.claimed_player_number() {
-                                        let target_ip = sm
-                                            .inventory
-                                            .devices
-                                            .get(&src_player)
-                                            .map(|d| d.ip_address)
-                                            .unwrap_or(ipv4);
                                         let tx_m = meta_tx.clone();
                                         let slot = cdj_stat.track_source_slot;
                                         let ttype = cdj_stat.track_type;
                                         let tid = cdj_stat.rekordbox_track_id;
+                                        let probe_nfs = probed_nfs_peers.insert(target_ip);
                                         tokio::spawn(async move {
                                             match fetch_track_metadata_from_dbserver(
                                                 target_ip,
@@ -545,13 +562,29 @@ impl ProDjDaemon {
                                             .await
                                             {
                                                 Ok(meta) => {
-                                                    let _ = tx_m.send((src_player, meta)).await;
+                                                    let _ = tx_m.send((src_player, tid, Some(meta))).await;
                                                 }
                                                 Err(e) => {
                                                     debug!("dbserver query failed for P{} track {}: {}", src_player, tid, e);
+                                                    if probe_nfs {
+                                                        if let Ok((mp, np)) = probe_cdj_nfs_ports(target_ip, Duration::from_secs(2)).await {
+                                                            info!("Pro DJ Link: CDJ {} exposes NFS fallback (mount={}, nfs={})", target_ip, mp, np);
+                                                        }
+                                                    }
+                                                    let _ = tx_m.send((src_player, tid, None)).await;
                                                 }
                                             }
                                         });
+                                    } else {
+                                        // Passive-only mode: probe NFS availability once per peer
+                                        in_flight_queries.remove(&(src_player, cdj_stat.rekordbox_track_id));
+                                        if probed_nfs_peers.insert(target_ip) {
+                                            tokio::spawn(async move {
+                                                if let Ok((mp, np)) = probe_cdj_nfs_ports(target_ip, Duration::from_secs(2)).await {
+                                                    info!("Pro DJ Link (passive): CDJ {} exposes NFS fallback (mount={}, nfs={})", target_ip, mp, np);
+                                                }
+                                            });
+                                        }
                                     }
                                 }
 

@@ -1,8 +1,8 @@
 use std::net::Ipv4Addr;
 
 pub const PRO_DJ_LINK_MAGIC: [u8; 10] = [
-    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x6a, 0x51, 0x73,
-]; // "Qspt1WmjQs"
+    0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c,
+]; // "Qspt1WmJOL" (verified against Deep Symmetry beat-link VirtualCdj.java)
 
 pub const DEFAULT_ANNOUNCE_PORT: u16 = 50000;
 pub const DEFAULT_BEAT_PORT: u16 = 50001;
@@ -392,7 +392,10 @@ pub fn build_keepalive_packet(
     pkt
 }
 
-/// Builds a 3-stage virtual CDJ claim packet (`stage`: 0x00, 0x02, or 0x04) for UDP port 50000
+/// Builds a 3-stage virtual CDJ claim packet matching Deep Symmetry `VirtualCdj.java` layouts:
+/// - Stage 1 (`0x00`, 44 bytes / `0x2C`): initial announce with MAC at `0x26..0x2C`
+/// - Stage 2 (`0x02`, 50 bytes / `0x32`): IP at `0x24..0x28`, MAC at `0x28..0x2E`, player number at `0x2E`
+/// - Stage 3 (`0x04`, 38 bytes / `0x26`): finalized player number at `0x24`
 pub fn build_claim_stage_packet(
     stage: u8,
     device_name: &str,
@@ -400,9 +403,52 @@ pub fn build_claim_stage_packet(
     ip: Ipv4Addr,
     mac: [u8; 6],
 ) -> Vec<u8> {
-    let mut pkt = build_keepalive_packet(device_name, player_number, ip, mac);
-    pkt[0x0A] = stage;
-    pkt
+    let mut name_bytes = [0u8; 20];
+    let src_bytes = device_name.as_bytes();
+    let copy_len = src_bytes.len().min(19);
+    name_bytes[..copy_len].copy_from_slice(&src_bytes[..copy_len]);
+
+    match stage {
+        0x00 => {
+            let mut pkt = vec![0u8; 0x2C];
+            pkt[0x00..0x0A].copy_from_slice(&PRO_DJ_LINK_MAGIC);
+            pkt[0x0A] = 0x00;
+            pkt[0x0C..0x20].copy_from_slice(&name_bytes);
+            pkt[0x20] = 0x01;
+            pkt[0x21] = 0x03;
+            pkt[0x23] = 0x2C;
+            pkt[0x24] = player_number;
+            pkt[0x25] = 0x01;
+            pkt[0x26..0x2C].copy_from_slice(&mac);
+            pkt
+        }
+        0x02 => {
+            let mut pkt = vec![0u8; 0x32];
+            pkt[0x00..0x0A].copy_from_slice(&PRO_DJ_LINK_MAGIC);
+            pkt[0x0A] = 0x02;
+            pkt[0x0C..0x20].copy_from_slice(&name_bytes);
+            pkt[0x20] = 0x01;
+            pkt[0x21] = 0x03;
+            pkt[0x23] = 0x32;
+            pkt[0x24..0x28].copy_from_slice(&ip.octets());
+            pkt[0x28..0x2E].copy_from_slice(&mac);
+            pkt[0x2E] = player_number;
+            pkt[0x30] = 0x01;
+            pkt
+        }
+        0x04 => {
+            let mut pkt = vec![0u8; 0x26];
+            pkt[0x00..0x0A].copy_from_slice(&PRO_DJ_LINK_MAGIC);
+            pkt[0x0A] = 0x04;
+            pkt[0x0C..0x20].copy_from_slice(&name_bytes);
+            pkt[0x20] = 0x01;
+            pkt[0x21] = 0x03;
+            pkt[0x23] = 0x26;
+            pkt[0x24] = player_number;
+            pkt
+        }
+        _ => build_keepalive_packet(device_name, player_number, ip, mac),
+    }
 }
 
 /// Convenience helper for Stage 1 claim packet (0x00)
