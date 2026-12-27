@@ -72,8 +72,8 @@ impl ParticipationStateMachine {
             return StateMachineAction::None;
         }
 
-        // 1. Check claim packet on port 50001 (opcode 0x00)
-        if buf.len() >= 0x25 && buf[0x1E] == 0x00 {
+        // 1. Check claim packets on port 50000 (stages 0x00, 0x02, 0x04 at offset 0x0A)
+        if buf.len() >= 0x25 && matches!(buf[0x0A], 0x00 | 0x02 | 0x04) {
             let claimed_number = buf[0x24];
             if let ParticipationState::ActiveVirtualPlayer { player_number, .. } = self.state {
                 if player_number == claimed_number {
@@ -295,12 +295,12 @@ mod tests {
         assert_eq!(action, StateMachineAction::None);
         assert!(!sm.is_active_player());
 
-        // Audio starts at t = 60s (Mixer status with On-Air mask 0x01)
-        let mut mixer_stat = vec![0u8; 0x40];
+        // Audio starts at t = 60s (UDP 50001 Mixer On-Air packet 0x03 with Ch 1 On-Air)
+        let mut mixer_stat = vec![0u8; 0x35];
         mixer_stat[0..10].copy_from_slice(&crate::protocol::PRO_DJ_LINK_MAGIC);
-        mixer_stat[0x1E] = 0x04;
-        mixer_stat[0x24] = 0x11;
-        mixer_stat[0x2C] = 0x01; // Ch 1 On-Air
+        mixer_stat[0x0A] = 0x03;
+        mixer_stat[0x21] = 0x21;
+        mixer_stat[0x24] = 0x01; // Ch 1 On-Air
         sm.on_packet_received(&mixer_stat, Ipv4Addr::new(192, 168, 85, 17), 60_000);
 
         // At t = 180s (2 minutes of audio), gate NOT passed yet

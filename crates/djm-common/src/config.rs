@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub remote: RemoteConfig,
     #[serde(default)]
     pub audio: AudioConfig,
+    #[serde(default)]
+    pub prodj: ProDjConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +294,33 @@ impl Default for AmbientMicConfig {
             post_set_hangover_mins: default_ambient_hangover(),
             sample_rate: default_ambient_sample_rate(),
             channels: default_ambient_channels(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProDjConfig {
+    /// "auto" (default safe virtual player with instant silent release) | "passive_only" | "disabled"
+    #[serde(default = "default_prodj_mode")]
+    pub mode: String,
+    /// "auto" (selects Ethernet interface matching Pro DJ Link peers, never Wi-Fi/hotspot) | "<ifname>"
+    #[serde(default = "default_prodj_interface")]
+    pub interface: String,
+}
+
+fn default_prodj_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_prodj_interface() -> String {
+    "auto".to_string()
+}
+
+impl Default for ProDjConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_prodj_mode(),
+            interface: default_prodj_interface(),
         }
     }
 }

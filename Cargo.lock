@@ -492,6 +492,7 @@ dependencies = [
  "chrono",
  "clap",
  "djm-common",
+ "djm-prodj",
  "serde_json",
  "tokio",
  "tracing",

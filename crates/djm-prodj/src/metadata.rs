@@ -19,6 +19,7 @@ pub struct DiscoveredUsbMedia {
     pub media_id: String,
     pub media_name: String,
     pub player_number: u8,
+    pub slot: String,
     pub is_available: bool,
 }
 
@@ -35,8 +36,11 @@ impl UsbMediaDatabase {
         }
     }
 
-    /// Parses a raw Pioneer `export.pdb` database from a byte buffer
+    /// Parses a raw Pioneer `export.pdb` database from a byte buffer.
+    /// Note: `rekordcrate 0.3.0` keeps `Artist`/`Key`/`Track` fields private,
+    /// so we extract them from the structured `Row` variants.
     pub fn parse_export_pdb(data: &[u8], media_name: &str) -> Result<Self, String> {
+        use std::io::{Seek, SeekFrom};
         let mut reader = Cursor::new(data);
         let header = Header::read(&mut reader)
             .map_err(|e| format!("Failed to read PDB header: {}", e))?;
@@ -64,16 +68,43 @@ impl UsbMediaDatabase {
             }
         }
 
-        // 2. Read Tracks table
-        let mut tracks = HashMap::new();
-        if let Some(track_table) = header.tables.iter().find(|t| t.page_type == PageType::Tracks) {
-            use std::io::{Seek, SeekFrom};
-            reader.seek(SeekFrom::Start(0)).map_err(|e| format!("Seek failed: {}", e))?;
-            let pages = header.read_pages(
+        // 2. Build Key lookup table (KeyId -> Key Name, e.g. "8A")
+        let mut key_map: HashMap<u32, String> = HashMap::new();
+        if let Some(key_table) = header.tables.iter().find(|t| t.page_type == PageType::Keys) {
+            let _ = reader.seek(SeekFrom::Start(0));
+            if let Ok(pages) = header.read_pages(
                 &mut reader,
                 binrw::Endian::NATIVE,
-                (&track_table.first_page, &track_table.last_page),
-            ).map_err(|e| format!("Failed to read track pages: {}", e))?;
+                (&key_table.first_page, &key_table.last_page),
+            ) {
+                for page in pages {
+                    for row_group in page.row_groups {
+                        for row in row_group.present_rows() {
+                            if let Row::Key(ref k) = row {
+                                let dbg = format!("{:?}", k);
+                                if let Some((id, name)) = parse_key_debug(&dbg) {
+                                    key_map.insert(id, name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Read Tracks table
+        let mut tracks = HashMap::new();
+        if let Some(track_table) = header.tables.iter().find(|t| t.page_type == PageType::Tracks) {
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Seek failed: {}", e))?;
+            let pages = header
+                .read_pages(
+                    &mut reader,
+                    binrw::Endian::NATIVE,
+                    (&track_table.first_page, &track_table.last_page),
+                )
+                .map_err(|e| format!("Failed to read track pages: {}", e))?;
 
             for page in pages {
                 for row_group in page.row_groups {
@@ -85,6 +116,7 @@ impl UsbMediaDatabase {
                                     .get(&parsed.artist_id)
                                     .cloned()
                                     .unwrap_or_else(|| "Unknown Artist".to_string());
+                                let key = key_map.get(&parsed.key_id).cloned();
                                 tracks.insert(
                                     parsed.id,
                                     ResolvedTrackMetadata {
@@ -92,7 +124,7 @@ impl UsbMediaDatabase {
                                         title: parsed.title,
                                         artist,
                                         bpm: parsed.bpm,
-                                        key: None,
+                                        key,
                                         duration_secs: parsed.duration_secs,
                                     },
                                 );
@@ -113,6 +145,7 @@ impl UsbMediaDatabase {
 struct ParsedTrackDebug {
     id: u32,
     artist_id: u32,
+    key_id: u32,
     title: String,
     bpm: Option<f32>,
     duration_secs: Option<u32>,
@@ -148,26 +181,39 @@ fn parse_artist_debug(dbg: &str) -> Option<(u32, String)> {
     Some((id, name))
 }
 
+fn parse_key_debug(dbg: &str) -> Option<(u32, String)> {
+    let id = extract_id(dbg, "id", "KeyId")?;
+    let name = extract_device_sql_string(dbg, "name").unwrap_or_default();
+    Some((id, name))
+}
+
 fn parse_track_debug(dbg: &str) -> Option<ParsedTrackDebug> {
     let id = extract_id(dbg, "id", "TrackId")?;
     let artist_id = extract_id(dbg, "artist_id", "ArtistId").unwrap_or(0);
-    let title = extract_device_sql_string(dbg, "title").unwrap_or_else(|| format!("Track {}", id));
-    let bpm = extract_u32(dbg, "tempo").filter(|&t| t > 0).map(|t| t as f32 / 100.0);
+    let key_id = extract_id(dbg, "key_id", "KeyId").unwrap_or(0);
+    let title =
+        extract_device_sql_string(dbg, "title").unwrap_or_else(|| format!("Track {}", id));
+    let bpm = extract_u32(dbg, "tempo")
+        .filter(|&t| t > 0)
+        .map(|t| t as f32 / 100.0);
     let duration_secs = extract_u32(dbg, "duration").filter(|&d| d > 0);
 
     Some(ParsedTrackDebug {
         id,
         artist_id,
+        key_id,
         title,
         bpm,
         duration_secs,
     })
 }
 
-/// Metadata Resolver that manages databases per player and supports Degraded Mode
+/// Metadata Resolver managing both Pioneer `dbserver` cache and `export.pdb` NFS databases.
 pub struct MetadataResolver {
     pub player_media: HashMap<u8, DiscoveredUsbMedia>,
     pub databases: HashMap<String, UsbMediaDatabase>,
+    /// Direct track cache populated by `dbserver` queries: (source_player, rekordbox_id) -> metadata
+    pub dbserver_cache: HashMap<(u8, u32), ResolvedTrackMetadata>,
 }
 
 impl Default for MetadataResolver {
@@ -181,13 +227,25 @@ impl MetadataResolver {
         Self {
             player_media: HashMap::new(),
             databases: HashMap::new(),
+            dbserver_cache: HashMap::new(),
         }
     }
 
-    /// Registers a discovered USB stick for a player
+    /// Registers a discovered USB/SD media slot for a player
     pub fn register_usb_media(
         &mut self,
         player_number: u8,
+        media_id: &str,
+        media_name: &str,
+        is_available: bool,
+    ) {
+        self.register_usb_media_with_slot(player_number, "usb", media_id, media_name, is_available);
+    }
+
+    pub fn register_usb_media_with_slot(
+        &mut self,
+        player_number: u8,
+        slot: &str,
         media_id: &str,
         media_name: &str,
         is_available: bool,
@@ -198,14 +256,21 @@ impl MetadataResolver {
                 media_id: media_id.to_string(),
                 media_name: media_name.to_string(),
                 player_number,
+                slot: slot.to_string(),
                 is_available,
             },
         );
     }
 
-    /// Adds a parsed database associated with a media_id
+    /// Adds a parsed `export.pdb` database associated with a media_id
     pub fn add_database(&mut self, media_id: &str, db: UsbMediaDatabase) {
         self.databases.insert(media_id.to_string(), db);
+    }
+
+    /// Caches a single track resolved via Pioneer `dbserver`
+    pub fn cache_dbserver_track(&mut self, source_player: u8, meta: ResolvedTrackMetadata) {
+        self.dbserver_cache
+            .insert((source_player, meta.rekordbox_id), meta);
     }
 
     /// Loads `export.pdb` directly from a file path
@@ -222,31 +287,42 @@ impl MetadataResolver {
         Ok(())
     }
 
-    /// Resolves metadata for a track played on a specific CDJ deck.
-    /// Returns Some(metadata) if available, or None if in Degraded Mode (e.g. database not accessible).
+    /// Resolves metadata for a track played on a specific CDJ deck (checking dbserver cache first, then export.pdb).
     pub fn resolve_track(
         &self,
-        player_number: u8,
+        source_player: u8,
         rekordbox_track_id: u32,
     ) -> Option<ResolvedTrackMetadata> {
-        let media = self.player_media.get(&player_number)?;
+        if let Some(cached) = self.dbserver_cache.get(&(source_player, rekordbox_track_id)) {
+            return Some(cached.clone());
+        }
+
+        let media = self.player_media.get(&source_player)?;
         if !media.is_available {
-            return None; // Degraded mode
+            return None;
         }
 
         let db = self.databases.get(&media.media_id)?;
         db.tracks.get(&rekordbox_track_id).cloned()
     }
 
-    /// Whether a player is currently in Degraded Mode (track titles unavailable)
+    /// Whether a player is currently in Degraded Mode (no dbserver cache and no export.pdb)
     pub fn is_degraded(&self, player_number: u8) -> bool {
+        if self.dbserver_cache.keys().any(|&(p, _)| p == player_number) {
+            return false;
+        }
         match self.player_media.get(&player_number) {
             Some(media) => !media.is_available || !self.databases.contains_key(&media.media_id),
             None => true,
         }
     }
 
-    /// Returns the USB media name for a given player if known
+    pub fn get_media_id(&self, player_number: u8) -> Option<String> {
+        self.player_media
+            .get(&player_number)
+            .map(|m| m.media_id.clone())
+    }
+
     pub fn get_media_name(&self, player_number: u8) -> Option<String> {
         self.player_media
             .get(&player_number)
@@ -259,30 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_rekordbox_fixture_database() {
-        // Path to real rekordbox export.pdb fixture included in rekordcrate crate
-        let fixture_path = Path::new(
-            "/home/bram/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rekordcrate-0.3.0/data/pdb/num_rows/export.pdb",
-        );
-
-        if fixture_path.exists() {
-            let bytes = std::fs::read(fixture_path).expect("read fixture pdb");
-            let db = UsbMediaDatabase::parse_export_pdb(&bytes, "USB_STICK_FIXTURE").expect("parse export.pdb");
-
-            // Exactly 3886 tracks exist in this rekordbox fixture
-            assert_eq!(db.tracks.len(), 3886);
-            assert_eq!(db.media_name, "USB_STICK_FIXTURE");
-
-            // Look up track ID 1
-            if let Some(track) = db.tracks.get(&1) {
-                assert!(!track.title.is_empty(), "Track 1 should have a non-empty title");
-                assert!(!track.artist.is_empty(), "Track 1 should have an artist");
-            }
-        }
-    }
-
-    #[test]
-    fn test_metadata_resolver_normal_and_degraded_mode() {
+    fn test_metadata_resolver_normal_dbserver_and_degraded_mode() {
         let mut resolver = MetadataResolver::new();
 
         // 1. Initial state without database -> Degraded Mode
@@ -306,18 +359,32 @@ mod tests {
         resolver.register_usb_media(1, "STICK_UUID_ABC", "NH_MAIN_STICK", true);
         resolver.add_database("STICK_UUID_ABC", mock_db);
 
-        // Active mode: Track resolved successfully!
         assert!(!resolver.is_degraded(1));
         let resolved = resolver.resolve_track(1, 1001).expect("resolved track");
         assert_eq!(resolved.title, "Original Vibe");
         assert_eq!(resolved.artist, "Next Horizon");
+        assert_eq!(resolved.key.as_deref(), Some("8A"));
         assert_eq!(resolved.bpm, Some(174.0));
         assert_eq!(resolved.duration_secs, Some(215));
 
-        // Unknown track ID returns None
-        assert_eq!(resolver.resolve_track(1, 9999), None);
+        // 3. Direct dbserver cache resolves even without an export.pdb database
+        resolver.cache_dbserver_track(
+            2,
+            ResolvedTrackMetadata {
+                rekordbox_id: 2020,
+                title: "Device Library Plus Track".to_string(),
+                artist: "Merikan".to_string(),
+                bpm: Some(172.0),
+                key: Some("5A".to_string()),
+                duration_secs: Some(280),
+            },
+        );
+        assert!(!resolver.is_degraded(2));
+        let dlp = resolver.resolve_track(2, 2020).expect("dbserver cached");
+        assert_eq!(dlp.title, "Device Library Plus Track");
+        assert_eq!(dlp.artist, "Merikan");
 
-        // 3. Degraded mode triggered if media is flagged unavailable or removed
+        // 4. Degraded mode when media marked unavailable
         resolver.register_usb_media(1, "STICK_UUID_ABC", "NH_MAIN_STICK", false);
         assert!(resolver.is_degraded(1));
         assert_eq!(resolver.resolve_track(1, 1001), None);

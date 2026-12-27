@@ -152,6 +152,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 17),
             mac_address: [0; 6],
             is_mixer: true,
+            packet_type: 0x06,
         };
         inv.update_device(a9, 1000);
         assert!(inv.is_six_player_supported);
@@ -163,6 +164,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 1),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
         inv.update_device(DiscoveredDevice {
             device_name: "CDJ-3000".to_string(),
@@ -170,6 +172,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 2),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
 
         // Highest free player number on 6-player network should be 6
@@ -182,6 +185,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 6),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
         assert_eq!(inv.highest_free_player_number(), Some(5));
     }
@@ -196,6 +200,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 17),
             mac_address: [0; 6],
             is_mixer: true,
+            packet_type: 0x06,
         }, 1000);
         assert!(!inv.is_six_player_supported);
 
@@ -206,6 +211,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 1),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
         inv.update_device(DiscoveredDevice {
             device_name: "CDJ-2000NXS2".to_string(),
@@ -213,6 +219,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 2),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
         inv.update_device(DiscoveredDevice {
             device_name: "CDJ-2000NXS2".to_string(),
@@ -220,6 +227,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 3),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
 
         // On 4-player network, highest free is 4
@@ -232,6 +240,7 @@ mod tests {
             ip_address: Ipv4Addr::new(192, 168, 85, 4),
             mac_address: [0; 6],
             is_mixer: false,
+            packet_type: 0x06,
         }, 1000);
         assert_eq!(inv.highest_free_player_number(), None);
     }

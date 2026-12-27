@@ -40,6 +40,23 @@ pub enum ProdjAction {
     Devices,
     /// Show active deck playback states and current tracks
     Decks,
+    /// Capture raw Pro DJ Link UDP packets (50000/50001/50002) into a .prodjcap file without root
+    Capture {
+        /// Output capture file path (e.g. booth.prodjcap)
+        #[arg(short, long, default_value = "booth.prodjcap")]
+        out: std::path::PathBuf,
+        /// Duration in seconds to capture
+        #[arg(short, long, default_value_t = 30)]
+        duration: u64,
+        /// UDP bind address
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+    },
+    /// Replay a .prodjcap file through the protocol, state machine, and tracker pipeline
+    Replay {
+        /// Path to the .prodjcap file
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -613,6 +630,36 @@ async fn stream_live_monitor() -> Result<()> {
 async fn cmd_prodj(action: Option<ProdjAction>) -> Result<()> {
     use djm_common::prodj::{default_prodj_socket_path, ProDjTelemetry};
 
+    let action = action.unwrap_or(ProdjAction::Status);
+    match action {
+        ProdjAction::Capture { out, duration, bind } => {
+            println!("Capturing Pro DJ Link UDP 50000/50001/50002 for {}s -> {}...", duration, out.display());
+            let count = djm_prodj::capture::capture_prodj_packets(&out, duration, &bind).await?;
+            println!("✓ Captured {} packets to {}", count, out.display());
+            return Ok(());
+        }
+        ProdjAction::Replay { file } => {
+            let summary = djm_prodj::capture::replay_prodj_capture(&file)?;
+            println!("\x1b[1m=== Pro DJ Link Capture Replay ({}) ===\x1b[0m", file.display());
+            println!("Total Frames:       {} ({} valid Pro DJ Link magic)", summary.total_frames, summary.valid_magic_frames);
+            println!("Devices Discovered: {}", summary.devices_discovered.len());
+            for d in &summary.devices_discovered {
+                println!("  - {}", d);
+            }
+            println!("Mixer On-Air Pkts:  {}", summary.mixer_on_air_frames);
+            println!("Mixer Status Pkts:  {}", summary.mixer_status_frames);
+            println!("CDJ Status Pkts:    {}", summary.cdj_status_frames);
+            println!("Media Info Pkts:    {}", summary.media_response_frames);
+            println!("Virtual Slot:       {:?}", summary.final_virtual_slot);
+            println!("Tracks Logged:      {}", summary.tracks_logged.len());
+            for t in &summary.tracks_logged {
+                println!("  - {}", t);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let socket_path = default_prodj_socket_path();
     let stream = match UnixStream::connect(&socket_path).await {
         Ok(s) => s,
@@ -631,7 +678,7 @@ async fn cmd_prodj(action: Option<ProdjAction>) -> Result<()> {
     let telem: ProDjTelemetry = serde_json::from_str(&first_line)
         .map_err(|e| anyhow::anyhow!("Invalid telemetry received from djm-prodj: {}", e))?;
 
-    match action.unwrap_or(ProdjAction::Status) {
+    match action {
         ProdjAction::Status => {
             println!("\x1b[1m=== Pioneer Pro DJ Link Status ===\x1b[0m");
             println!("Devices on Network: {}", telem.network_device_count);
@@ -688,7 +735,7 @@ async fn cmd_prodj(action: Option<ProdjAction>) -> Result<()> {
                 for d in &telem.decks {
                     let on_air_str = if d.is_on_air { "\x1b[31;1mON-AIR\x1b[0m" } else { "OFF" };
                     let state_str = if d.is_playing { "PLAY" } else { "CUE" };
-                    let bpm_str = d.bpm.map(|b| format!("{:.1}", b)).unwrap_or_else(|| "--".to_string());
+                    let bpm_str = d.effective_bpm.or(d.bpm).map(|b| format!("{:.1}", b)).unwrap_or_else(|| "--".to_string());
                     let title = d.track_title.as_deref().unwrap_or("Unavailable");
                     let artist = d.track_artist.as_deref().unwrap_or("Unavailable");
                     let media = d.usb_media_name.as_deref().or(d.usb_media_id.as_deref()).unwrap_or("--");
@@ -704,6 +751,7 @@ async fn cmd_prodj(action: Option<ProdjAction>) -> Result<()> {
                 }
             }
         }
+        ProdjAction::Capture { .. } | ProdjAction::Replay { .. } => unreachable!(),
     }
     Ok(())
 }

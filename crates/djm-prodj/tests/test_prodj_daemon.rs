@@ -53,6 +53,7 @@ async fn test_prodj_broadcaster_and_jsonl_logging() -> Result<()> {
         is_playing: true,
         is_master: true,
         bpm: Some(126.0),
+        effective_bpm: Some(126.0),
         pitch_percent: Some(0.0),
         rekordbox_id: Some(42),
         track_title: Some("Banger".to_string()),
@@ -108,6 +109,7 @@ async fn test_prodj_broadcaster_and_jsonl_logging() -> Result<()> {
             usb_media_id: Some("USB_KEY_1".to_string()),
             usb_media_name: Some("Main Set".to_string()),
             cumulative_on_air_secs: 25.0,
+            recording_offset_secs: Some(2700.0),
         },
     };
     logger.log_entry(&played_entry)?;

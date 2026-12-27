@@ -9,11 +9,11 @@ This document records protocol observations, packet captures, and hardware behav
 - **Topology**: Switched Ethernet (100Base-TX or 1000Base-T). Mixers (DJM-V10, DJM-A9) contain internal switches; external switches must not filter UDP broadcasts.
 - **Addressing**: Link devices use static IPs in `192.168.85.0/24` or link-local auto-IP (`169.254.0.0/16`) if no DHCP server is present.
 - **Standard Ports**:
-  - `UDP 50000`: Device Announce / Keep-Alive discovery (broadcast)
-  - `UDP 50001`: Player number claim & arbitration (broadcast)
-  - `UDP 50002`: Real-time status stream (CDJ play state, pitch, On-Air channel mask from mixer)
-  - `TCP 12523`: Database query server (Pioneer DB server for metadata queries)
-  - `TCP/UDP 111` & `TCP/UDP 2049`: Sun RPC / NFS server exporting USB media on CDJs (`/media/...`)
+  - `UDP 50000`: Device Announce / Keep-Alive (`0x06`) & 3-stage virtual player claim (`0x00`/`0x02`/`0x04`)
+  - `UDP 50001`: Beat packets (`0x28`) & Mixer Channels On-Air (`0x03`)
+  - `UDP 50002`: Real-time status stream (CDJ status `0x0A`, Mixer status `0x29`, Media query/response `0x05`/`0x06`)
+  - `TCP 12523`: Pioneer `RemoteDBServer` port-mapper (returns dynamic DB query port, typically `TCP 1051`)
+  - `TCP/UDP 111` & `TCP/UDP 2049`: Sun RPC / NFS server exporting USB media on CDJs (passive fallback)
 
 ---
 
@@ -24,10 +24,11 @@ All Pro DJ Link UDP packets share a 10-byte magic header:
 Hex:    51 73 70 74 31 57 6d 6a 51 73
 ASCII:  Q  s  p  t  1  W  m  j  Q  s
 ```
-Following the magic header:
-- `Offset 0x0A..0x1E` (20 bytes): Device name, ASCII, null-padded (e.g. `"DJM-A9\0\0..."`, `"CDJ-3000\0\0..."`)
-- `Offset 0x1E` (1 byte): Packet category / sub-type
-- `Offset 0x24` (1 byte): Source Player Number (`0x01`–`0x06`, `0x11`–`0x14` for mixers)
+Following the magic header (Deep Symmetry `beat-link` / *dysentery* layout):
+- `Offset 0x0A` (1 byte): Packet type (`0x06` Keep-Alive, `0x00`/`0x02`/`0x04` Claim stages, `0x03` Mixer On-Air, `0x0A` CDJ Status, `0x29` Mixer Status, `0x05`/`0x06` Media Query/Response)
+- `Offset 0x0C..0x1F` (20 bytes in keep-alive): Device name, ASCII, null-padded (e.g. `"DJM-V10"`, `"DJM-A9"`, `"CDJ-3000"`)
+- `Offset 0x21` (1 byte in status) / `0x24` (1 byte in keep-alive): Player / Device Number (`0x01`–`0x06`, `0x21` for mixers)
+- CDJ Status (`0x0A` on UDP `50002`): `0x28` source player, `0x29` source slot (`0x02` SD / `0x03` USB), `0x2A` track type, `0x2C..0x2F` Rekordbox Track ID, `0x7B` play state, `0x89` flags (`0x08` On-Air, `0x10` Sync, `0x20` Master, `0x40` Play), `0x8D..0x8F` 24-bit pitch, `0x92..0x93` BPM×100, `0x9F` master handoff.
 
 ### Annotated Wire Captures
 

@@ -36,6 +36,8 @@ pub struct ProDjDeckStatus {
     pub is_playing: bool,
     pub is_master: bool,
     pub bpm: Option<f32>,
+    #[serde(default)]
+    pub effective_bpm: Option<f32>,
     pub pitch_percent: Option<f32>,
     pub rekordbox_id: Option<u32>,
     pub track_title: Option<String>,
@@ -58,6 +60,7 @@ impl Default for ProDjDeckStatus {
             is_playing: false,
             is_master: false,
             bpm: None,
+            effective_bpm: None,
             pitch_percent: None,
             rekordbox_id: None,
             track_title: None,
@@ -88,6 +91,8 @@ pub struct ProDjPlayedTrack {
     pub usb_media_id: Option<String>,
     pub usb_media_name: Option<String>,
     pub cumulative_on_air_secs: f32,
+    #[serde(default)]
+    pub recording_offset_secs: Option<f64>,
 }
 
 /// Discovered USB media on a player
@@ -178,6 +183,17 @@ pub enum ProDjLogEntry {
         state_event: String,
         details: String,
     },
+    #[serde(rename = "usb_handover")]
+    UsbHandover {
+        timestamp_rfc3339: String,
+        #[serde(default)]
+        recording_offset_secs: Option<f64>,
+        from_media_id: Option<String>,
+        from_media_name: Option<String>,
+        to_media_id: String,
+        to_media_name: String,
+        player_number: u8,
+    },
 }
 
 /// Reads and parses all entries from a `<session>_prodj.jsonl` log file.
@@ -206,25 +222,46 @@ pub fn extract_usb_handovers(entries: &[ProDjLogEntry]) -> Vec<UsbHandover> {
     let mut current_media_id: Option<String> = None;
 
     for entry in entries {
-        if let ProDjLogEntry::TrackPlayed { timestamp_rfc3339, track } = entry {
-            if let Some(ref m_id) = track.usb_media_id {
-                let is_new = match &current_media_id {
-                    Some(cur) => cur != m_id,
-                    None => true,
-                };
-                if is_new {
-                    if let Ok(ts) = DateTime::parse_from_rfc3339(timestamp_rfc3339) {
-                        handovers.push(UsbHandover {
-                            timestamp: ts,
-                            media_id: m_id.clone(),
-                            media_name: track.usb_media_name.clone().unwrap_or_else(|| m_id.clone()),
-                            player_number: track.player_number,
-                            track_title: Some(track.title.clone()),
-                        });
-                        current_media_id = Some(m_id.clone());
+        match entry {
+            ProDjLogEntry::UsbHandover {
+                timestamp_rfc3339,
+                to_media_id,
+                to_media_name,
+                player_number,
+                ..
+            } => {
+                if let Ok(ts) = DateTime::parse_from_rfc3339(timestamp_rfc3339) {
+                    handovers.push(UsbHandover {
+                        timestamp: ts,
+                        media_id: to_media_id.clone(),
+                        media_name: to_media_name.clone(),
+                        player_number: *player_number,
+                        track_title: None,
+                    });
+                    current_media_id = Some(to_media_id.clone());
+                }
+            }
+            ProDjLogEntry::TrackPlayed { timestamp_rfc3339, track } => {
+                if let Some(ref m_id) = track.usb_media_id {
+                    let is_new = match &current_media_id {
+                        Some(cur) => cur != m_id,
+                        None => true,
+                    };
+                    if is_new {
+                        if let Ok(ts) = DateTime::parse_from_rfc3339(timestamp_rfc3339) {
+                            handovers.push(UsbHandover {
+                                timestamp: ts,
+                                media_id: m_id.clone(),
+                                media_name: track.usb_media_name.clone().unwrap_or_else(|| m_id.clone()),
+                                player_number: track.player_number,
+                                track_title: Some(track.title.clone()),
+                            });
+                            current_media_id = Some(m_id.clone());
+                        }
                     }
                 }
             }
+            _ => {}
         }
     }
     handovers
@@ -268,6 +305,7 @@ mod tests {
                     usb_media_id: Some("USB_ALICE".to_string()),
                     usb_media_name: Some("Alice Stick".to_string()),
                     cumulative_on_air_secs: 22.0,
+                    recording_offset_secs: Some(300.0),
                 },
             },
             ProDjLogEntry::TrackPlayed {
@@ -284,6 +322,7 @@ mod tests {
                     usb_media_id: Some("USB_ALICE".to_string()),
                     usb_media_name: Some("Alice Stick".to_string()),
                     cumulative_on_air_secs: 25.0,
+                    recording_offset_secs: Some(600.0),
                 },
             },
             ProDjLogEntry::TrackPlayed {
@@ -300,6 +339,7 @@ mod tests {
                     usb_media_id: Some("USB_BOB".to_string()),
                     usb_media_name: Some("Bob Stick".to_string()),
                     cumulative_on_air_secs: 21.0,
+                    recording_offset_secs: Some(3600.0),
                 },
             },
         ];
