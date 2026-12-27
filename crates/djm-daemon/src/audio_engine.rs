@@ -14,7 +14,7 @@ use djm_common::protocol::{ControlCommand, RecordingState, Telemetry};
 use rtrb::RingBuffer;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -78,6 +78,9 @@ impl AudioEngine {
         let mut segment_index = 1;
 
         let mut clip_counter = 0u64;
+        let xrun_counter = Arc::new(AtomicU64::new(0));
+        let ring_overrun_counter = Arc::new(AtomicU64::new(0));
+        let mut ring_peak_window: VecDeque<(Instant, u8)> = VecDeque::new();
         let mut peak_l_hold = -9600i16;
         let mut peak_r_hold = -9600i16;
         let mut live_peak_l = -9600i16;
@@ -236,10 +239,13 @@ impl AudioEngine {
 
                         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
+                        let xrun_spawn = xrun_counter.clone();
+                        let overrun_spawn = ring_overrun_counter.clone();
                         let spawn_res = std::thread::Builder::new()
                             .name("djm-alsa-capture".to_string())
                             .spawn(move || {
-                                let cap = AlsaCapture::new(cap_prof.clone(), &hw_dev_spawn, engine_running.clone());
+                                let cap = AlsaCapture::new(cap_prof.clone(), &hw_dev_spawn, engine_running.clone())
+                                    .with_health_counters(xrun_spawn, overrun_spawn);
                                 if let Err(e) = cap.run_capture_loop(new_prod, Some(ready_tx)) {
                                     warn!("ALSA capture on {} exited: {}", hw_dev_spawn, e);
                                 }
@@ -697,6 +703,28 @@ impl AudioEngine {
                     }
                 }
 
+                let ring_fill_pct = if ring_capacity > 0 {
+                    ((consumer.slots() as f64 / ring_capacity as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                } else {
+                    0
+                };
+                let now_inst = Instant::now();
+                ring_peak_window.push_back((now_inst, ring_fill_pct));
+                while let Some(&(ts, _)) = ring_peak_window.front() {
+                    if now_inst.duration_since(ts) > Duration::from_secs(5) {
+                        ring_peak_window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let ring_peak_pct = ring_peak_window
+                    .iter()
+                    .map(|&(_, pct)| pct)
+                    .max()
+                    .unwrap_or(ring_fill_pct);
+
                 let telemetry = Telemetry {
                     state: silence_gate.state(),
                     hw_pad_db: headroom_guard.current_pad(),
@@ -725,6 +753,10 @@ impl AudioEngine {
                     pause_countdown_secs: silence_gate.silence_countdown_remaining(),
                     recent_logs: recent_events.iter().cloned().collect(),
                     prodj: None,
+                    xrun_count: xrun_counter.load(Ordering::Relaxed),
+                    ring_overrun_count: ring_overrun_counter.load(Ordering::Relaxed),
+                    ring_buffer_fill_pct: ring_fill_pct,
+                    ring_buffer_peak_pct: ring_peak_pct,
                 };
 
                 let _ = telemetry_tx.send(telemetry);

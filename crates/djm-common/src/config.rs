@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub audio: AudioConfig,
     #[serde(default)]
     pub prodj: ProDjConfig,
+    #[serde(default)]
+    pub cloud: CloudConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +42,12 @@ pub struct StorageConfig {
     pub fsync_interval_secs: u64,
     #[serde(default = "default_min_free_disk")]
     pub min_free_disk_gb: f64,
+    #[serde(default = "default_auto_prune_below_gb")]
+    pub auto_prune_below_gb: f64,
+    #[serde(default = "default_target_free_disk_gb")]
+    pub target_free_disk_gb: f64,
+    #[serde(default)]
+    pub retention_days: u32,
 }
 
 fn default_output_dir() -> String {
@@ -57,6 +65,12 @@ fn default_fsync_interval() -> u64 {
 fn default_min_free_disk() -> f64 {
     2.0
 }
+fn default_auto_prune_below_gb() -> f64 {
+    10.0
+}
+fn default_target_free_disk_gb() -> f64 {
+    20.0
+}
 
 impl Default for StorageConfig {
     fn default() -> Self {
@@ -66,6 +80,9 @@ impl Default for StorageConfig {
             flac_compression_level: default_flac_compression(),
             fsync_interval_secs: default_fsync_interval(),
             min_free_disk_gb: default_min_free_disk(),
+            auto_prune_below_gb: default_auto_prune_below_gb(),
+            target_free_disk_gb: default_target_free_disk_gb(),
+            retention_days: 0,
         }
     }
 }
@@ -271,7 +288,7 @@ pub struct AmbientMicConfig {
 }
 
 fn default_ambient_enabled() -> bool {
-    true
+    false
 }
 fn default_ambient_device() -> String {
     "auto".to_string()
@@ -321,6 +338,109 @@ impl Default for ProDjConfig {
         Self {
             mode: default_prodj_mode(),
             interface: default_prodj_interface(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cloud_remote")]
+    pub remote: String,
+    #[serde(default = "default_remote_folder_template")]
+    pub remote_folder_template: String,
+    /// "mastered_mp3" | "raw_flac" | "studio_outputs" | "all"
+    #[serde(default = "default_upload_mode")]
+    pub upload_mode: String,
+    /// Matches djm_common::studio::Preset: "streaming" (-14 LUFS) | "club" (-11 LUFS)
+    #[serde(default = "default_mastering_preset")]
+    pub mastering_preset: String,
+    #[serde(default = "default_mp3_bitrate_kbps")]
+    pub mp3_bitrate_kbps: u32,
+    #[serde(default)]
+    pub include_ambient: bool,
+    #[serde(default)]
+    pub include_djm_mic: bool,
+    #[serde(default)]
+    pub include_warmups: bool,
+    /// "never" | "verified_uploaded" | "replace_raw_with_mp3"
+    #[serde(default = "default_delete_after_upload")]
+    pub delete_after_upload: String,
+    /// "off" | "upload_only" | "upload_and_master"
+    #[serde(default = "default_during_recording")]
+    pub during_recording: String,
+    #[serde(default = "default_live_ring_fill_margin_pct")]
+    pub live_ring_fill_margin_pct: u8,
+    #[serde(default = "default_hard_ring_fill_ceiling_pct")]
+    pub hard_ring_fill_ceiling_pct: u8,
+    #[serde(default = "default_live_bandwidth_limit")]
+    pub live_bandwidth_limit: String,
+    #[serde(default = "default_idle_quiet_period_secs")]
+    pub idle_quiet_period_secs: u64,
+    #[serde(default = "default_check_interval_secs")]
+    pub check_interval_secs: u64,
+    #[serde(default)]
+    pub bandwidth_limit: String,
+}
+
+fn default_cloud_remote() -> String {
+    "gdrive:DJM-Recordings".to_string()
+}
+fn default_remote_folder_template() -> String {
+    "{date}_{mixer}".to_string()
+}
+fn default_upload_mode() -> String {
+    "mastered_mp3".to_string()
+}
+fn default_mastering_preset() -> String {
+    "streaming".to_string()
+}
+fn default_mp3_bitrate_kbps() -> u32 {
+    320
+}
+fn default_delete_after_upload() -> String {
+    "never".to_string()
+}
+fn default_during_recording() -> String {
+    "off".to_string()
+}
+fn default_live_ring_fill_margin_pct() -> u8 {
+    20
+}
+fn default_hard_ring_fill_ceiling_pct() -> u8 {
+    75
+}
+fn default_live_bandwidth_limit() -> String {
+    "2M".to_string()
+}
+fn default_idle_quiet_period_secs() -> u64 {
+    300
+}
+fn default_check_interval_secs() -> u64 {
+    60
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            remote: default_cloud_remote(),
+            remote_folder_template: default_remote_folder_template(),
+            upload_mode: default_upload_mode(),
+            mastering_preset: default_mastering_preset(),
+            mp3_bitrate_kbps: default_mp3_bitrate_kbps(),
+            include_ambient: false,
+            include_djm_mic: false,
+            include_warmups: false,
+            delete_after_upload: default_delete_after_upload(),
+            during_recording: default_during_recording(),
+            live_ring_fill_margin_pct: default_live_ring_fill_margin_pct(),
+            hard_ring_fill_ceiling_pct: default_hard_ring_fill_ceiling_pct(),
+            live_bandwidth_limit: default_live_bandwidth_limit(),
+            idle_quiet_period_secs: default_idle_quiet_period_secs(),
+            check_interval_secs: default_check_interval_secs(),
+            bandwidth_limit: String::new(),
         }
     }
 }
@@ -417,7 +537,7 @@ mod tests {
         assert_eq!(loaded.gain_and_hardware.default_capture_level, "-19dB");
         assert!(!loaded.audio.djm_mic.include_in_master);
         assert!(loaded.audio.djm_mic.separate_recording);
-        assert!(loaded.audio.ambient_mic.enabled);
+        assert!(!loaded.audio.ambient_mic.enabled);
         assert_eq!(loaded.audio.ambient_mic.device, "auto");
         assert_eq!(loaded.audio.ambient_mic.post_set_hangover_mins, 15);
     }
@@ -427,7 +547,12 @@ mod tests {
         let default_cfg = AppConfig::default();
         assert!(!default_cfg.audio.djm_mic.include_in_master);
         assert!(default_cfg.audio.djm_mic.separate_recording);
-        assert!(default_cfg.audio.ambient_mic.enabled);
+        assert!(!default_cfg.audio.ambient_mic.enabled);
+        assert_eq!(default_cfg.cloud.mastering_preset, "streaming");
+        assert_eq!(default_cfg.cloud.delete_after_upload, "never");
+        assert_eq!(default_cfg.cloud.during_recording, "off");
+        assert_eq!(default_cfg.storage.auto_prune_below_gb, 10.0);
+        assert_eq!(default_cfg.storage.target_free_disk_gb, 20.0);
         assert_eq!(default_cfg.audio.ambient_mic.device, "auto");
         assert_eq!(default_cfg.audio.ambient_mic.post_set_hangover_mins, 15);
         assert_eq!(default_cfg.audio.ambient_mic.sample_rate, 48000);

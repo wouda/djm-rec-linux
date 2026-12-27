@@ -320,7 +320,7 @@ fn draw_status_logs(f: &mut Frame, area: Rect, t: &Telemetry, status_msg: Option
 }
 
 fn draw_footer(f: &mut Frame, area: Rect) {
-    let hotkeys = Line::from(vec![
+    let mut spans = vec![
         Span::styled("[P]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(" Pair Phone  "),
         Span::styled("[H]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
@@ -337,7 +337,19 @@ fn draw_footer(f: &mut Frame, area: Rect) {
         Span::raw(" Reset  "),
         Span::styled("[Q]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
         Span::raw(" Exit"),
-    ]);
+    ];
+    if let Some(cloud) = djm_common::cloud::CloudSyncStatus::load(&djm_common::cloud::default_sync_status_path()) {
+        if cloud.enabled {
+            let (label, color) = match cloud.state.as_str() {
+                "uploading" | "mastering" => (format!("Cloud: {} ({} synced)", cloud.state, cloud.verified_count), Color::Cyan),
+                "tripped" | "error" => (format!("Cloud: {}", cloud.state), Color::Red),
+                "paused_recording" => ("Cloud: Paused (Rec)".to_string(), Color::Yellow),
+                _ => (format!("Cloud: {} ({})", cloud.state, cloud.verified_count), Color::Green),
+            };
+            spans.push(Span::styled(format!("  [{}]", label), Style::default().fg(color)));
+        }
+    }
+    let hotkeys = Line::from(spans);
 
     f.render_widget(Paragraph::new(hotkeys).alignment(Alignment::Center), area);
 }

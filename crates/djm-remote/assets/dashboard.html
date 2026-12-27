@@ -825,6 +825,46 @@
       alert(e);
     }
   }
+  async function refreshCloudStatus() {
+    try {
+      const res = await fetch(`/api/cloud/status?token=${encodeURIComponent(token)}`);
+      if (!res.ok) return;
+      const c = await res.json();
+      let card = document.getElementById('cloudSyncCard');
+      if (!card) {
+        const container = document.querySelector('.container') || document.body;
+        card = document.createElement('div');
+        card.id = 'cloudSyncCard';
+        card.className = 'card';
+        card.style.marginTop = '12px';
+        container.appendChild(card);
+      }
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <strong>Cloud Auto-Upload:</strong>
+            <span>${c.enabled ? c.state.toUpperCase() : 'DISABLED'}</span>
+            <span style="opacity:0.75;margin-left:8px;">(${c.upload_mode} · ${c.verified_count} verified · ${Number(c.free_disk_gb || 0).toFixed(1)} GB free)</span>
+            ${c.circuit_breaker_reason ? `<div style="color:#f59e0b;font-size:12px;">⚠ ${c.circuit_breaker_reason}</div>` : ''}
+            ${c.last_error ? `<div style="color:#ef4444;font-size:12px;">Error: ${c.last_error}</div>` : ''}
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button onclick="triggerCloudSync()">Sync Now</button>
+          </div>
+        </div>`;
+    } catch(e) {}
+  }
+
+  async function triggerCloudSync() {
+    const res = await fetch(`/api/cloud/sync?token=${encodeURIComponent(token)}`, { method: 'POST' });
+    if (res.status === 409) {
+      alert('Recording is active — cloud sync is paused to protect live audio.');
+    } else if (res.ok) {
+      refreshCloudStatus();
+    }
+  }
+  setInterval(refreshCloudStatus, 10000);
+  refreshCloudStatus();
 </script>
 </body>
 </html>

@@ -76,6 +76,9 @@ impl WebServer {
             .route("/ws", get(handle_websocket_upgrade))
             .route("/api/status", get(handle_api_status))
             .route("/api/prodj/status", get(handle_api_prodj_status))
+            .route("/api/cloud/status", get(handle_api_cloud_status))
+            .route("/api/cloud/sync", post(handle_api_cloud_sync))
+            .route("/api/cloud/retry", post(handle_api_cloud_retry))
             .route("/api/command", post(handle_api_command))
             .route("/api/audio/test-stream", get(handle_audio_test_stream))
             .route("/api/audio/test-stream.flac", get(handle_audio_test_stream))
@@ -125,6 +128,57 @@ async fn handle_api_prodj_status(
     }
     let p = state.prodj_rx.borrow().clone();
     Ok(Json(p))
+}
+
+async fn handle_api_cloud_status(
+    State(state): State<WebState>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Result<Json<djm_common::cloud::CloudSyncStatus>, StatusCode> {
+    if !is_authorized(&state.auth_token, query.token.as_deref(), &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut status = djm_common::cloud::CloudSyncStatus::load(&djm_common::cloud::default_sync_status_path())
+        .unwrap_or_default();
+    if let Some(ref err) = status.last_error {
+        status.last_error = Some(djm_common::cloud::redact_secrets(err));
+    }
+    Ok(Json(status))
+}
+
+async fn handle_api_cloud_sync(
+    State(state): State<WebState>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_authorized(&state.auth_token, query.token.as_deref(), &headers) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Unauthorized"})),
+        ));
+    }
+    let t = state.telemetry_rx.borrow().clone();
+    if t.state == RecordingState::Recording {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "Cannot trigger manual cloud sync while recording is active"})),
+        ));
+    }
+    tokio::spawn(async {
+        let _ = tokio::process::Command::new("djm-box")
+            .args(["cloud", "sync"])
+            .status()
+            .await;
+    });
+    Ok(Json(serde_json::json!({"status": "started"})))
+}
+
+async fn handle_api_cloud_retry(
+    State(state): State<WebState>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    handle_api_cloud_sync(State(state), Query(query), headers).await
 }
 
 async fn handle_api_command(
@@ -625,6 +679,49 @@ mod tests {
         assert_eq!(body_bytes.len(), content_length);
 
         let _ = std::fs::remove_file(test_flac);
+    }
+
+    #[tokio::test]
+    async fn test_cloud_status_and_sync_conflict_while_recording() {
+        let (_tel_tx, tel_rx) = watch::channel(Telemetry {
+            state: RecordingState::Recording,
+            ..Default::default()
+        });
+        let (_prodj_tx, prodj_rx) = watch::channel(None);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(16);
+        let state = WebState {
+            auth_token: "secret123".to_string(),
+            recordings_dir: std::env::temp_dir(),
+            telemetry_rx: tel_rx,
+            prodj_rx,
+            command_tx: cmd_tx,
+            running: Arc::new(AtomicBool::new(true)),
+        };
+
+        let app = WebServer::create_router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloud/status?token=secret123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let app2 = WebServer::create_router(state);
+        let resp2 = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cloud/sync?token=secret123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

@@ -95,6 +95,11 @@ impl ApplianceSetup {
         let config_path = AppConfig::default_config_path();
         if config_path.exists() {
             info!("Existing configuration found at {}", config_path.display());
+            if let Ok(existing) = AppConfig::load_or_create(&config_path) {
+                if existing.audio.ambient_mic.enabled {
+                    info!("  ℹ Note: Your existing config has [audio.ambient_mic].enabled = true (new installs default to false to save ~35% disk space). Edit {} to disable if unused.", config_path.display());
+                }
+            }
             return Ok(config_path);
         }
 
@@ -170,6 +175,27 @@ WantedBy=default.target
 "#
     }
 
+    pub fn generate_sync_service() -> &'static str {
+        r#"[Unit]
+Description=djm-box Fault-Isolated Cloud Auto-Upload & Disk Retention Service
+After=network-online.target djm-box-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/djm-box cloud daemon
+Restart=always
+RestartSec=10
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+Environment="RUST_LOG=info"
+
+[Install]
+WantedBy=default.target
+"#
+    }
+
     pub fn install_systemd_user_services(dry_run: bool) -> Result<()> {
         let user_systemd_dir = if let Some(home) = std::env::var_os("HOME") {
             PathBuf::from(home).join(".config/systemd/user")
@@ -180,16 +206,19 @@ WantedBy=default.target
         let daemon_path = user_systemd_dir.join("djm-box-daemon.service");
         let remote_path = user_systemd_dir.join("djm-box-remote.service");
         let prodj_path = user_systemd_dir.join("djm-box-prodj.service");
+        let sync_path = user_systemd_dir.join("djm-box-sync.service");
 
         info!("Installing systemd user service: {}", daemon_path.display());
         info!("Installing systemd user service: {}", remote_path.display());
         info!("Installing systemd user service: {}", prodj_path.display());
+        info!("Installing systemd user service: {}", sync_path.display());
 
         if !dry_run {
             fs::create_dir_all(&user_systemd_dir)?;
             fs::write(&daemon_path, Self::generate_daemon_service())?;
             fs::write(&remote_path, Self::generate_remote_service())?;
             fs::write(&prodj_path, Self::generate_prodj_service())?;
+            fs::write(&sync_path, Self::generate_sync_service())?;
         }
 
         Ok(())

@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod process;
 pub mod setup;
 
@@ -20,6 +21,30 @@ use tracing_subscriber::FmtSubscriber;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CloudAction {
+    /// Guided wizard to connect Google Drive, Nextcloud, S3/R2/B2, or SFTP via rclone
+    Setup,
+    /// Show cloud sync status, disk headroom, and kernel throttling checks
+    Status,
+    /// Run a single cloud auto-mastering & upload sync cycle
+    Sync {
+        /// Preview which files would be mastered/uploaded without modifying anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Prune local verified-uploaded files according to delete_after_upload & auto_prune_below_gb
+    Prune {
+        /// Preview which files would be deleted without removing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run a pre-gig live-recording stress test to verify hardware headroom for during_recording
+    Selftest,
+    /// Run the fault-isolated background cloud sync daemon (used by djm-box-sync.service)
+    Daemon,
 }
 
 #[derive(Subcommand, Debug)]
@@ -153,6 +178,11 @@ enum Commands {
     Prodj {
         #[command(subcommand)]
         action: Option<ProdjAction>,
+    },
+    /// Cloud auto-upload (Google Drive / rclone), auto-mastered MP3 sync, and disk retention
+    Cloud {
+        #[command(subcommand)]
+        action: Option<CloudAction>,
     },
 }
 
@@ -328,6 +358,14 @@ async fn main() -> Result<()> {
         Commands::Prodj { action } => {
             cmd_prodj(action).await?;
         }
+        Commands::Cloud { action } => match action.unwrap_or(CloudAction::Status) {
+            CloudAction::Setup => cloud::cmd_cloud_setup().await?,
+            CloudAction::Status => cloud::cmd_cloud_status().await?,
+            CloudAction::Sync { dry_run } => cloud::cmd_cloud_sync(dry_run).await?,
+            CloudAction::Prune { dry_run } => cloud::cmd_cloud_prune(dry_run).await?,
+            CloudAction::Selftest => cloud::cmd_cloud_selftest().await?,
+            CloudAction::Daemon => cloud::cmd_cloud_daemon().await?,
+        },
     }
 
     Ok(())

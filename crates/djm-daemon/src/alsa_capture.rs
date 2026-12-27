@@ -2,7 +2,7 @@ use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::ValueOr;
 use djm_common::profile::MixerProfile;
 use rtrb::Producer;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -22,6 +22,8 @@ pub struct AlsaCapture {
     profile: MixerProfile,
     device_name: String,
     running: Arc<AtomicBool>,
+    xrun_count: Arc<AtomicU64>,
+    ring_overrun_count: Arc<AtomicU64>,
 }
 
 struct PlaybackGuard {
@@ -44,7 +46,19 @@ impl AlsaCapture {
             profile,
             device_name: device_name.to_string(),
             running,
+            xrun_count: Arc::new(AtomicU64::new(0)),
+            ring_overrun_count: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_health_counters(
+        mut self,
+        xrun_count: Arc<AtomicU64>,
+        ring_overrun_count: Arc<AtomicU64>,
+    ) -> Self {
+        self.xrun_count = xrun_count;
+        self.ring_overrun_count = ring_overrun_count;
+        self
     }
 
     /// Spawns a silent playback feeder thread for UAC2 implicit-feedback mixers (such as DJM-A9)
@@ -317,6 +331,7 @@ impl AlsaCapture {
 
                         if producer.push((s24_l, s24_r)).is_err() {
                             // Ring buffer overrun, drop frame to maintain realtime capture
+                            self.ring_overrun_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -329,6 +344,7 @@ impl AlsaCapture {
                         continue;
                     } else {
                         // Attempt xrun / suspend recovery
+                        self.xrun_count.fetch_add(1, Ordering::Relaxed);
                         if let Err(rec_err) = pcm.try_recover(err, false) {
                             error!("ALSA recover failed: {}", rec_err);
                             return Err(CaptureError::Disconnected);

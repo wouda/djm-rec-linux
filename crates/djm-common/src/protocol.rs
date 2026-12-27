@@ -77,6 +77,14 @@ pub struct Telemetry {
     pub recent_logs: Vec<String>,
     #[serde(default)]
     pub prodj: Option<crate::prodj::ProDjTelemetry>,
+    #[serde(default)]
+    pub xrun_count: u64,
+    #[serde(default)]
+    pub ring_overrun_count: u64,
+    #[serde(default)]
+    pub ring_buffer_fill_pct: u8,
+    #[serde(default)]
+    pub ring_buffer_peak_pct: u8,
 }
 
 impl Default for Telemetry {
@@ -100,6 +108,10 @@ impl Default for Telemetry {
             pause_countdown_secs: None,
             recent_logs: Vec::new(),
             prodj: None,
+            xrun_count: 0,
+            ring_overrun_count: 0,
+            ring_buffer_fill_pct: 0,
+            ring_buffer_peak_pct: 0,
         }
     }
 }
@@ -202,6 +214,10 @@ impl Telemetry {
             pause_countdown_secs: None,
             recent_logs: Vec::new(),
             prodj: None,
+            xrun_count: 0,
+            ring_overrun_count: 0,
+            ring_buffer_fill_pct: 0,
+            ring_buffer_peak_pct: 0,
         })
     }
 }
