@@ -46,7 +46,11 @@ class _PostEventStudioScreenState extends State<PostEventStudioScreen> {
   @override
   void initState() {
     super.initState();
-    _loadSessions();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _loadSessions();
+      }
+    });
   }
 
   @override
@@ -63,13 +67,17 @@ class _PostEventStudioScreenState extends State<PostEventStudioScreen> {
     try {
       final list = await transport.fetchStudioSessions();
       if (!mounted) return;
+      EventSession? initialSelection;
       setState(() {
         _sessions = list;
         _isLoadingSessions = false;
         if (list.isNotEmpty && _selectedSession == null) {
-          _selectSession(list.first);
+          initialSelection = list.first;
         }
       });
+      if (initialSelection != null) {
+        await _selectSession(initialSelection!);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoadingSessions = false);

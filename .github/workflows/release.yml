@@ -36,14 +36,23 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libflac-dev libogg-dev pkg-config ffmpeg
+          sudo apt-get install -y libasound2-dev libflac-dev flac libogg-dev pkg-config ffmpeg
 
       - name: Run workspace tests
         if: matrix.arch == 'x86_64'
         env:
           DJM_STATIC_FLAC: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo test --workspace
+          set +e
+          cargo test --workspace 2>&1 | tee /tmp/flutter_build.log
+          TEST_STATUS=${PIPESTATUS[0]}
+          if [ $TEST_STATUS -ne 0 ]; then
+            echo "::error::cargo test --workspace failed with exit code $TEST_STATUS"
+            python3 flutter_app/post_failure_log.py || true
+            exit 1
+          fi
+          set -e
 
       - name: Build release binaries (static libFLAC)
         env:
@@ -117,13 +126,23 @@ jobs:
 
       - name: Configure Flutter project & run tests
         working-directory: flutter_app
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -rf android
           flutter create --platforms=android --org com.craterdnb --project-name djm_companion .
           rm -f test/widget_test.dart
           flutter pub get
           python3 inject_permissions.py
-          flutter test
+          set +e
+          flutter test 2>&1 | tee /tmp/flutter_build.log
+          TEST_STATUS=${PIPESTATUS[0]}
+          if [ $TEST_STATUS -ne 0 ]; then
+            echo "::error::flutter test failed with exit code $TEST_STATUS"
+            python3 post_failure_log.py || true
+            exit 1
+          fi
+          set -e
 
       - name: Build Release APK
         working-directory: flutter_app

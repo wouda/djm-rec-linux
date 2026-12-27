@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:djm_companion/models/pairing_info.dart';
 import 'package:djm_companion/models/prodj.dart';
 import 'package:djm_companion/models/telemetry.dart';
 import 'package:djm_companion/screens/dashboard_screen.dart';
@@ -26,7 +27,7 @@ class MockTransportManager extends ChangeNotifier implements TransportManager {
   bool isScanningSubnet = false;
 
   @override
-  dynamic pairingInfo;
+  PairingInfo? pairingInfo;
 
   @override
   String get audioStreamUrl => "http://10.42.0.1:8080/api/audio/test-stream";
