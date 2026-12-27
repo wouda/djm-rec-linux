@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "djm-cli"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "djm-common"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "byteorder",
  "chrono",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "djm-daemon"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "alsa",
  "anyhow",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "djm-prodj"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "binrw",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "djm-remote"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "djm-tui"
-version = "0.2.8"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "crossterm",

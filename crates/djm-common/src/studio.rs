@@ -2743,7 +2743,10 @@ mod tests {
     #[test]
     fn test_session_grouping_and_warmup_detection() {
         let rec_dir = Path::new("/home/bram/Recordings");
-        if !rec_dir.exists() {
+        let pt04 = rec_dir.join("AlphaTheta_DJM-A9_2026-10-30_22-00-06_pt04.log");
+        let pt06 = rec_dir.join("AlphaTheta_DJM-A9_2026-10-30_23-00-02_pt06.log");
+        if !pt04.exists() || !pt06.exists() {
+            eprintln!("2026-10-30 fixture recordings not available on this machine, skipping");
             return;
         }
 
@@ -2777,6 +2780,60 @@ mod tests {
             seam_06_07.discrepancy_ms
         );
         assert!(seam_06_07.discrepancy_ms < 50.0);
+    }
+
+    #[test]
+    fn test_synthetic_session_grouping_and_warmup_detection() {
+        use std::fs;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "djm_studio_grouping_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // Warmup pt01: short 2m soundcheck ended by Silence Timeout Gate
+        let pt01_log = tmp_dir.join("Pioneer_DJM-V10_2026-12-27_22-00-00_pt01.log");
+        let pt01_flac = tmp_dir.join("Pioneer_DJM-V10_2026-12-27_22-00-00_pt01.flac");
+        fs::write(&pt01_flac, b"fLaC").unwrap();
+        fs::write(
+            &pt01_log,
+            "[2026-12-27T22:00:00+01:00] [SESSION_START] Mixer: Pioneer DJM-V10 | Sample rate: 96000 Hz | Pad: -19 dB | Auto-Guard: true | Pre-roll: 192000 samples\n\
+             [2026-12-27T22:02:00+01:00] [SESSION_STOP] Session closed (Silence Timeout Gate) | Total duration: 00:02:00 | Total size: 25 MB | Max peak: -12.0 dBFS | Total clips: 0\n",
+        )
+        .unwrap();
+
+        // Main event pt02: 3-hour rollover
+        let pt02_log = tmp_dir.join("Pioneer_DJM-V10_2026-12-27_23-00-00_pt02.log");
+        let pt02_flac = tmp_dir.join("Pioneer_DJM-V10_2026-12-27_23-00-00_pt02.flac");
+        fs::write(&pt02_flac, b"fLaC").unwrap();
+        fs::write(
+            &pt02_log,
+            "[2026-12-27T23:00:00+01:00] [SESSION_START] Mixer: Pioneer DJM-V10 | Sample rate: 96000 Hz | Pad: -19 dB | Auto-Guard: true | Pre-roll: 192000 samples\n\
+             [2026-12-28T02:00:00+01:00] [SESSION_STOP] Session closed (Max Segment Duration Rollover) | Total duration: 03:00:00 | Total size: 3200 MB | Max peak: -1.0 dBFS | Total clips: 0\n",
+        )
+        .unwrap();
+
+        // Main event pt03: contiguous after rollover
+        let pt03_log = tmp_dir.join("Pioneer_DJM-V10_2026-12-28_02-00-00_pt03.log");
+        let pt03_flac = tmp_dir.join("Pioneer_DJM-V10_2026-12-28_02-00-00_pt03.flac");
+        fs::write(&pt03_flac, b"fLaC").unwrap();
+        fs::write(
+            &pt03_log,
+            "[2026-12-28T02:00:00+01:00] [SESSION_START] Mixer: Pioneer DJM-V10 | Sample rate: 96000 Hz | Pad: -19 dB | Auto-Guard: true | Pre-roll: 0 samples\n\
+             [2026-12-28T04:00:00+01:00] [SESSION_STOP] Session closed (Silence Timeout Gate) | Total duration: 02:00:00 | Total size: 2100 MB | Max peak: -0.5 dBFS | Total clips: 0\n",
+        )
+        .unwrap();
+
+        let sessions = group_event_sessions(&tmp_dir).expect("group synthetic sessions");
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        let main_indices: Vec<usize> = session.segments.iter().map(|s| s.index).collect();
+        let warmup_indices: Vec<usize> = session.warmup_segments.iter().map(|s| s.index).collect();
+        assert_eq!(main_indices, vec![2, 3]);
+        assert_eq!(warmup_indices, vec![1]);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

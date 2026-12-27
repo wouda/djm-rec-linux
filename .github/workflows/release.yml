@@ -17,10 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             arch: x86_64
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             arch: aarch64
 
@@ -36,23 +36,44 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libflac-dev pkg-config
+          sudo apt-get install -y libasound2-dev libflac-dev libogg-dev pkg-config
 
-      - name: Symlink libflac.so for flac-sys
+      - name: Run workspace tests
+        if: matrix.arch == 'x86_64'
+        env:
+          DJM_STATIC_FLAC: "1"
         run: |
-          for dir in /usr/lib /usr/lib/*-linux-gnu* /usr/lib64 /usr/local/lib; do
-            if [ -f "$dir/libFLAC.so" ] && [ ! -f "$dir/libflac.so" ]; then
-              sudo ln -sf "$dir/libFLAC.so" "$dir/libflac.so" || true
-            fi
-          done
+          cargo test --workspace
 
-      - name: Build release binaries
+      - name: Build release binaries (static libFLAC)
+        env:
+          DJM_STATIC_FLAC: "1"
         run: |
           cargo build --release --target ${{ matrix.target }}
 
+      - name: Verify binary portability (no dynamic libFLAC/libogg, GLIBC <= 2.35)
+        run: |
+          DAEMON="target/${{ matrix.target }}/release/djm-daemon"
+          echo "=== ldd $DAEMON ==="
+          ldd "$DAEMON"
+          if ldd "$DAEMON" | grep -iE 'libFLAC|libogg'; then
+            echo "::error::djm-daemon still dynamically links libFLAC or libogg!"
+            exit 1
+          fi
+
+          for bin in djm-box djm-daemon djm-tui djm-remote djm-prodj; do
+            BIN_PATH="target/${{ matrix.target }}/release/$bin"
+            MAX_GLIBC=$(objdump -T "$BIN_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+            echo "$bin max GLIBC: ${MAX_GLIBC:-none}"
+            if [ -n "$MAX_GLIBC" ] && [ "$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "2.35" ]; then
+              echo "::error::$bin requires GLIBC_$MAX_GLIBC (> 2.35)!"
+              exit 1
+            fi
+          done
+
       - name: Package artifacts
         run: |
-          TAG_NAME="${GITHUB_REF_NAME:-v0.2.8}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.3.0-rc.1}"
           PKG_DIR="djm-rec-linux-${TAG_NAME}-${{ matrix.arch }}"
           mkdir -p "$PKG_DIR/bin"
           
@@ -60,6 +81,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/djm-daemon" "$PKG_DIR/bin/"
           cp "target/${{ matrix.target }}/release/djm-tui" "$PKG_DIR/bin/"
           cp "target/${{ matrix.target }}/release/djm-remote" "$PKG_DIR/bin/"
+          cp "target/${{ matrix.target }}/release/djm-prodj" "$PKG_DIR/bin/"
           cp README.md LICENSE "$PKG_DIR/"
           
           TARBALL="${PKG_DIR}.tar.gz"
@@ -172,4 +194,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
